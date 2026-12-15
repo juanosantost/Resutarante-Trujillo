@@ -209,6 +209,11 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
                           </span>
                           <span className="font-black shrink-0">{formatCOP(it.price * it.quantity)}</span>
                         </div>
+                        {it.isTakeout && (
+                          <div className="font-bold leading-tight pl-2 text-black" style={{ fontSize: `${Math.max(9, bodyFontSize - 1)}px` }}>
+                            Para llevar{(it.packagingFee || 0) > 0 ? ` (Empaque +${formatCOP(it.packagingFee || 0)} c/u)` : ''}
+                          </div>
+                        )}
                         {modSummary && (
                           <div className="font-bold leading-tight pl-2 text-black" style={{ fontSize: `${Math.max(9, bodyFontSize - 1)}px` }}>
                             {modSummary}

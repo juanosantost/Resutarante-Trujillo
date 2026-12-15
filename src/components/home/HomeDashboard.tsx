@@ -780,6 +780,14 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({ onNavigate }) => {
                                         → {it.deliveryDestination.label}
                                       </span>
                                     )}
+                                    {it.isTakeout && !isCancelled && (
+                                      <span className="px-1.5 py-0.2 rounded text-[9px] font-black bg-amber-950/70 text-amber-300 border border-amber-600/50">
+                                        Para llevar
+                                        {(it.packagingFee || 0) > 0
+                                          ? ` (+${formatCOP(it.packagingFee || 0)})`
+                                          : ''}
+                                      </span>
+                                    )}
                                   </div>
                                   {modSummary && (
                                     <span className={`text-[10px] block leading-snug pl-3 whitespace-normal break-words ${isCancelled ? 'line-through text-[#78716c]' : 'text-[#a8a29e]'}`}>

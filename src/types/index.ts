@@ -407,6 +407,8 @@ export interface CustomizedItemSelection {
   totalPrice: number;
   effectiveRecipe?: RecipeIngredient[];
   prepStationId?: string;
+  isTakeout?: boolean;
+  packagingFee?: number;
 }
 
 export interface MenuItem {
@@ -487,6 +489,8 @@ export interface OrderItem {
   adjustments?: ProductAdjustment[];
   effectiveRecipe?: RecipeIngredient[];
   deliveryDestination?: OrderItemDestination;
+  isTakeout?: boolean;
+  packagingFee?: number;
   paid?: boolean;
   paidAt?: string;
   paidPaymentId?: string;
@@ -562,6 +566,8 @@ export interface ComandaItem {
   station: KitchenStation;
   notes?: string;
   selectedModifiers?: SelectedModifierDetail[];
+  isTakeout?: boolean;
+  packagingFee?: number;
   status: ComandaItemStatus;
 }
 

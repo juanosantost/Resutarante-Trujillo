@@ -280,9 +280,16 @@ export const KitchenKDSView: React.FC = () => {
                             {item.quantity}x
                           </div>
                           <div className="flex-1 min-w-0">
-                            <span className={`text-xs font-bold leading-snug block break-words ${isItemReady ? 'line-through text-emerald-400' : ''}`}>
-                              {item.name}
-                            </span>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className={`text-xs font-bold leading-snug break-words ${isItemReady ? 'line-through text-emerald-400' : ''}`}>
+                                {item.name}
+                              </span>
+                              {item.isTakeout && (
+                                <span className="px-1.5 py-0.5 rounded text-[9px] font-black uppercase bg-amber-950/90 text-amber-300 border border-amber-600/70 tracking-wider">
+                                  Empacar / Para llevar
+                                </span>
+                              )}
+                            </div>
 
                             {item.notes && (
                               <p className="text-[11px] text-[#e6ca65] italic mt-1 font-semibold bg-[#2a2315] px-2 py-0.5 rounded border border-[#52411e] break-words">

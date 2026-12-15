@@ -105,6 +105,8 @@ export const KitchenTicketModal: React.FC<KitchenTicketModalProps> = ({
           notes: ci.notes ?? matchedOrderItem?.notes,
           selectedModifiers: ci.selectedModifiers ?? matchedOrderItem?.selectedModifiers,
           deliveryDestination: matchedOrderItem?.deliveryDestination,
+          isTakeout: ci.isTakeout ?? matchedOrderItem?.isTakeout,
+          packagingFee: ci.packagingFee ?? matchedOrderItem?.packagingFee,
           roundNumber: comanda.roundNumber || 1,
           sentToKitchen: true,
         };
@@ -337,6 +339,11 @@ export const KitchenTicketModal: React.FC<KitchenTicketModalProps> = ({
                           <div className="text-black uppercase font-black break-words">
                             {it.name}
                           </div>
+                          {it.isTakeout && (
+                            <div className="font-black text-black uppercase tracking-wide mt-0.5" style={bodyStyle}>
+                              *** EMPACAR / PARA LLEVAR ***
+                            </div>
+                          )}
                           {includePrices && it.price > 0 && (
                             <div className="font-mono text-black font-bold" style={bodyStyle}>
                               ${(it.price * it.quantity).toLocaleString('es-CO')}

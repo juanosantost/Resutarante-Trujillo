@@ -23,6 +23,7 @@ export interface PriceBreakdown {
   modifiersSurcharge: number;
   omissionDiscounts: number;
   swapsSurcharge: number;
+  packagingFee: number;
   discountsAmount: number;
   surchargesAmount: number;
   subtotalBeforeAdjustments: number;
@@ -39,6 +40,7 @@ export interface PriceBreakdown {
  * - Descuentos por no seleccionar categorías del Menú del día (omissionDiscountsTotal)
  * - Posibles recargos por cambio de componentes en combo
  * - Descuentos y recargos comerciales fijos o porcentuales
+ * - Costo adicional de empaque / para llevar por unidad (packagingFee)
  */
 export function calculateCustomizedProductPrice(
   basePrice: number,
@@ -47,7 +49,8 @@ export function calculateCustomizedProductPrice(
   swapSurcharges: number[] = [],
   quantity: number = 1,
   adjustments: ProductAdjustment[] = [],
-  omissionDiscountsTotal: number = 0
+  omissionDiscountsTotal: number = 0,
+  packagingFee: number = 0
 ): PriceBreakdown {
   const safeQty = Math.max(1, Math.floor(quantity || 1));
   const variantAdj = variant?.priceAdjustment || 0;
@@ -58,6 +61,7 @@ export function calculateCustomizedProductPrice(
   }, 0);
   const swapTotal = swapSurcharges.reduce((acc, s) => acc + (s || 0), 0);
   const safeOmissionDiscount = Math.max(0, omissionDiscountsTotal || 0);
+  const safePackagingFee = Math.max(0, Math.round(packagingFee || 0));
 
   const subtotalBase = Math.max(0, basePrice + variantAdj + modTotal + swapTotal - safeOmissionDiscount);
 
@@ -74,7 +78,7 @@ export function calculateCustomizedProductPrice(
     }
   }
 
-  const unitPrice = Math.max(0, subtotalBase - discountsAmount + surchargesAmount);
+  const unitPrice = Math.max(0, subtotalBase - discountsAmount + surchargesAmount + safePackagingFee);
   const totalPrice = unitPrice * safeQty;
 
   return {
@@ -83,6 +87,7 @@ export function calculateCustomizedProductPrice(
     modifiersSurcharge: modTotal,
     omissionDiscounts: safeOmissionDiscount,
     swapsSurcharge: swapTotal,
+    packagingFee: safePackagingFee,
     discountsAmount,
     surchargesAmount,
     subtotalBeforeAdjustments: subtotalBase,

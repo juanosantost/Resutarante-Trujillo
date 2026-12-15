@@ -4,6 +4,7 @@ import { useRestaurant } from '../../context/RestaurantContext';
 import { useToast } from '../../context/ToastContext';
 import { useMenuConfig } from '../../context/MenuConfigContext';
 import { normalizeUserRole } from '../../utils/auth';
+import { getEffectiveTaxRate } from '../../utils/calculations';
 import {
   LayoutGrid,
   ClipboardList,
@@ -681,7 +682,10 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
             <span>NIT: {currentBranch?.nit || '901.458.920-4'}</span>
           </div>
           <div className="text-[11px] text-[#78716c]">
-            Pesos Colombianos (COP) · Zona Horaria: America/Bogota (UTC-5) · Impoconsumo 8%
+            Pesos Colombianos (COP) · Zona Horaria: America/Bogota (UTC-5)
+            {getEffectiveTaxRate(currentBranch) > 0
+              ? ` · Impoconsumo ${Math.round(getEffectiveTaxRate(currentBranch) * 100)}%`
+              : ''}
           </div>
         </div>
       </footer>

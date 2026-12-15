@@ -107,7 +107,11 @@ export const BranchConfigView: React.FC<BranchConfigViewProps> = ({ onNavigateTo
 
                 <div className="mt-3 pt-2 border-t border-[#2d281e] flex items-center justify-between text-xs text-[#d6d3d1]">
                   <span>Teléfono: {branch.phone}</span>
-                  <span className="text-[#d4af37] font-bold">Impoconsumo: {((branch.receiptConfig?.showTax === false || branch.taxRate === 0) ? 0 : (branch.taxRate * 100)).toFixed(0)}%</span>
+                  {branch.receiptConfig?.showTax !== false && branch.taxRate > 0 && (
+                    <span className="text-[#d4af37] font-bold">
+                      Impoconsumo: {(branch.taxRate * 100).toFixed(0)}%
+                    </span>
+                  )}
                 </div>
               </div>
             );
@@ -122,7 +126,13 @@ export const BranchConfigView: React.FC<BranchConfigViewProps> = ({ onNavigateTo
           <span>Configuración Regional y Fiscal (Colombia)</span>
         </h3>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div
+          className={`grid grid-cols-1 ${
+            currentBranch && currentBranch.receiptConfig?.showTax !== false && currentBranch.taxRate > 0
+              ? 'sm:grid-cols-3'
+              : 'sm:grid-cols-2'
+          } gap-3`}
+        >
           <div className="bg-[#18171f] p-3.5 rounded-xl border border-[#2d281e]">
             <span className="text-[10px] uppercase font-bold text-[#a8a29e] block">Moneda de Operación</span>
             <span className="text-sm font-black text-[#fef3c7] mt-1 block">Pesos Colombianos (COP)</span>
@@ -135,11 +145,15 @@ export const BranchConfigView: React.FC<BranchConfigViewProps> = ({ onNavigateTo
             <span className="text-[11px] text-[#78716c]">Registros y auditoría en hora colombiana</span>
           </div>
 
-          <div className="bg-[#18171f] p-3.5 rounded-xl border border-[#2d281e]">
-            <span className="text-[10px] uppercase font-bold text-[#a8a29e] block">Impuestos Gastronómicos</span>
-            <span className="text-sm font-black text-emerald-400 mt-1 block">Impoconsumo 8%</span>
-            <span className="text-[11px] text-[#78716c]">Ley 1935 / Estatuto Tributario Art. 512-1</span>
-          </div>
+          {currentBranch && currentBranch.receiptConfig?.showTax !== false && currentBranch.taxRate > 0 && (
+            <div className="bg-[#18171f] p-3.5 rounded-xl border border-[#2d281e]">
+              <span className="text-[10px] uppercase font-bold text-[#a8a29e] block">Impuestos Gastronómicos</span>
+              <span className="text-sm font-black text-emerald-400 mt-1 block">
+                Impoconsumo {Math.round(currentBranch.taxRate * 100)}%
+              </span>
+              <span className="text-[11px] text-[#78716c]">Ley 1935 / Estatuto Tributario Art. 512-1</span>
+            </div>
+          )}
         </div>
       </div>
 

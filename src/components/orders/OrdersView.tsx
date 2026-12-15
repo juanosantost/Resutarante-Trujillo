@@ -274,6 +274,14 @@ export const OrdersView: React.FC = () => {
                                           → {it.deliveryDestination.label}
                                         </span>
                                       )}
+                                      {it.isTakeout && !isCancelled && (
+                                        <span className="px-1.5 py-0.2 rounded text-[9px] font-black bg-amber-950/70 text-amber-300 border border-amber-600/50">
+                                          Para llevar
+                                          {(it.packagingFee || 0) > 0
+                                            ? ` (+${formatCOP(it.packagingFee || 0)})`
+                                            : ''}
+                                        </span>
+                                      )}
                                     </div>
                                     <div className="flex items-center gap-1.5 shrink-0">
                                       <span className={`font-semibold shrink-0 ${isCancelled ? 'line-through text-red-400/70' : 'text-[#fef3c7]'}`}>
@@ -343,15 +351,10 @@ export const OrdersView: React.FC = () => {
                         <span>Subtotal:</span>
                         <span>{formatCOP(order.subtotal)}</span>
                       </div>
-                      {order.tax > 0 ? (
+                      {order.tax > 0 && (
                         <div className="flex justify-between text-[#a8a29e]">
                           <span>Impoconsumo ({order.subtotal > 0 ? Math.round((order.tax / order.subtotal) * 100) : 8}%):</span>
                           <span>{formatCOP(order.tax)}</span>
-                        </div>
-                      ) : (
-                        <div className="flex justify-between text-[#78716c]">
-                          <span>Impoconsumo:</span>
-                          <span className="font-mono text-[#a8a29e]">$0</span>
                         </div>
                       )}
                       {order.tip > 0 && (

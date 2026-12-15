@@ -15,6 +15,10 @@ import {
   getCatalogGroupByCategoryPreference,
   sortOrderItemsByCatalogConfig,
 } from '../../utils/productUtils';
+import {
+  getDefaultPackagingFeeForItem,
+  sanitizePackagingFee,
+} from '../../utils/packagingUtils';
 import { ReceiptModal } from './ReceiptModal';
 import {
   X,
@@ -93,6 +97,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
   const [editPrice, setEditPrice] = useState<number>(0);
   const [editNotes, setEditNotes] = useState<string>('');
+  const [editIsTakeout, setEditIsTakeout] = useState<boolean>(false);
+  const [editPackagingFee, setEditPackagingFee] = useState<number>(0);
 
   // 5. Medios de pago y propinas
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('efectivo');
@@ -320,20 +326,44 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   };
 
   const handleStartEditItem = (item: OrderItem) => {
+    const prevFee = item.isTakeout ? sanitizePackagingFee(item.packagingFee) : 0;
     setEditingItemId(item.id);
-    setEditPrice(item.price);
+    setEditPrice(Math.max(0, (item.price || 0) - prevFee));
     setEditNotes(item.notes || '');
+    setEditIsTakeout(Boolean(item.isTakeout));
+    setEditPackagingFee(prevFee);
+  };
+
+  const handleToggleEditTakeout = (checked: boolean) => {
+    setEditIsTakeout(checked);
+    if (!checked) {
+      setEditPackagingFee(0);
+      return;
+    }
+    const target = items.find((it) => it.id === editingItemId);
+    if (target) {
+      const matchedProd = products.find((p) => p.id === target.menuItemId);
+      setEditPackagingFee(getDefaultPackagingFeeForItem(target, matchedProd?.isDailyMenu));
+    }
   };
 
   const handleSaveEditItem = () => {
     if (!editingItemId) return;
-    setItems((prev) =>
-      prev.map((it) =>
-        it.id === editingItemId
-          ? { ...it, price: Math.max(0, editPrice), notes: editNotes.trim() }
-          : it
-      )
+    const safeBase = Math.max(0, Math.round(editPrice || 0));
+    const safeFee = editIsTakeout ? sanitizePackagingFee(editPackagingFee) : 0;
+    const nextItems = items.map((it) =>
+      it.id === editingItemId
+        ? {
+            ...it,
+            price: safeBase + safeFee,
+            notes: editNotes.trim(),
+            isTakeout: editIsTakeout,
+            packagingFee: safeFee,
+          }
+        : it
     );
+    setItems(nextItems);
+    persistUpdatedItems(nextItems);
     setEditingItemId(null);
   };
 
@@ -750,6 +780,15 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                                 </span>
                               )}
 
+                              {item.isTakeout && !isCancelled && (
+                                <span className="px-1.5 py-0.5 rounded text-[9px] font-black uppercase bg-amber-950/70 text-amber-300 border border-amber-600/60 tracking-wider">
+                                  Para llevar
+                                  {(item.packagingFee || 0) > 0
+                                    ? ` · Empaque +${formatCOP(item.packagingFee || 0)}`
+                                    : ''}
+                                </span>
+                              )}
+
                               <span className={`text-[10px] font-mono ${isCancelled ? 'line-through text-[#78716c]' : 'text-[#a8a29e]'}`}>
                                 {formatCOP(item.price)} c/u
                               </span>
@@ -907,15 +946,10 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                     <span>Subtotal Selección:</span>
                     <span className="font-semibold text-[#fef3c7]">{formatCOP(totalsResult.subtotal)}</span>
                   </div>
-                  {taxRate > 0 ? (
+                  {taxRate > 0 && (
                     <div className="flex justify-between text-[#a8a29e]">
                       <span>Impoconsumo ({Math.round(taxRate * 100)}%):</span>
                       <span className="font-semibold text-[#fef3c7]">{formatCOP(totalsResult.tax)}</span>
-                    </div>
-                  ) : (
-                    <div className="flex justify-between text-[#78716c] text-[11px]">
-                      <span>Impoconsumo:</span>
-                      <span className="font-mono text-[#a8a29e]">Desactivado en Sede ($0)</span>
                     </div>
                   )}
 
@@ -1520,7 +1554,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             <div className="space-y-3">
               <div>
                 <label className="block text-[11px] font-bold text-[#a8a29e] mb-1">
-                  Precio Unitario (COP):
+                  Precio Base Unitario (COP):
                 </label>
                 <input
                   type="number"
@@ -1528,6 +1562,44 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   onChange={(e) => setEditPrice(Math.max(0, parseInt(e.target.value) || 0))}
                   className="w-full bg-[#121117] border border-[#383124] rounded-lg px-3 py-2 text-sm font-bold text-[#fef3c7]"
                 />
+              </div>
+
+              <div className="p-3 rounded-xl bg-[#121117] border border-[#383124] space-y-2">
+                <label className="inline-flex items-center gap-2 cursor-pointer select-none text-xs font-bold text-[#fef3c7]">
+                  <input
+                    type="checkbox"
+                    checked={editIsTakeout}
+                    onChange={(e) => handleToggleEditTakeout(e.target.checked)}
+                    className="w-4 h-4 rounded accent-[#d4af37] cursor-pointer"
+                  />
+                  <span>Empacar / Para llevar</span>
+                </label>
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-[#a8a29e]">
+                    Costo de empaque (COP):
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={500}
+                    value={editIsTakeout ? editPackagingFee : ''}
+                    placeholder="0"
+                    onChange={(e) => {
+                      const val = sanitizePackagingFee(e.target.value);
+                      setEditPackagingFee(val);
+                      if (val > 0 && !editIsTakeout) setEditIsTakeout(true);
+                    }}
+                    className="w-28 bg-[#18171f] border border-[#383124] rounded-lg px-2.5 py-1 text-right text-xs font-mono font-bold text-[#d4af37]"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between text-[11px] pt-1 border-t border-[#2d281e]">
+                  <span className="text-[#a8a29e]">Total unitario con empaque:</span>
+                  <span className="font-mono font-black text-[#d4af37]">
+                    {formatCOP(Math.max(0, editPrice) + (editIsTakeout ? sanitizePackagingFee(editPackagingFee) : 0))}
+                  </span>
+                </div>
               </div>
 
               <div>

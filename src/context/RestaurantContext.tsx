@@ -279,6 +279,8 @@ interface RestaurantContextType {
       selectedModifiers?: SelectedModifierDetail[];
       adjustments?: ProductAdjustment[];
       effectiveRecipe?: RecipeIngredient[];
+      isTakeout?: boolean;
+      packagingFee?: number;
     }>;
     notes?: string;
     includeTip?: boolean;
@@ -294,6 +296,8 @@ interface RestaurantContextType {
       selectedModifiers?: SelectedModifierDetail[];
       adjustments?: ProductAdjustment[];
       effectiveRecipe?: RecipeIngredient[];
+      isTakeout?: boolean;
+      packagingFee?: number;
     }>,
     destinationInput?: RoundDestinationInput
   ) => Promise<void>;
@@ -1131,6 +1135,8 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       selectedModifiers?: SelectedModifierDetail[];
       adjustments?: ProductAdjustment[];
       effectiveRecipe?: RecipeIngredient[];
+      isTakeout?: boolean;
+      packagingFee?: number;
     }>;
     notes?: string;
     includeTip?: boolean;
@@ -1165,6 +1171,8 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         selectedModifiers: it.selectedModifiers || [],
         adjustments: it.adjustments || [],
         effectiveRecipe: it.effectiveRecipe || it.menuItem.recipe || [],
+        isTakeout: Boolean(it.isTakeout),
+        packagingFee: it.isTakeout ? Math.max(0, Math.round(it.packagingFee || 0)) : 0,
       }));
 
       // Totales
@@ -1245,6 +1253,8 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           station: oi.station,
           notes: oi.notes,
           selectedModifiers: oi.selectedModifiers || [],
+          isTakeout: Boolean(oi.isTakeout),
+          packagingFee: oi.isTakeout ? oi.packagingFee || 0 : 0,
           status: 'pendiente',
         })),
         waiterName: staffName,
@@ -1364,6 +1374,8 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       selectedModifiers?: SelectedModifierDetail[];
       adjustments?: ProductAdjustment[];
       effectiveRecipe?: RecipeIngredient[];
+      isTakeout?: boolean;
+      packagingFee?: number;
     }>,
     destinationInput?: RoundDestinationInput
   ) => {
@@ -1407,6 +1419,8 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         selectedModifiers: it.selectedModifiers || [],
         adjustments: it.adjustments || [],
         effectiveRecipe: it.effectiveRecipe || it.menuItem.recipe || [],
+        isTakeout: Boolean(it.isTakeout),
+        packagingFee: it.isTakeout ? Math.max(0, Math.round(it.packagingFee || 0)) : 0,
         ...(attachItemDestination ? { deliveryDestination: resolvedDest.destination } : {}),
       }));
 
@@ -1546,6 +1560,8 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           station: oi.station,
           notes: oi.notes,
           selectedModifiers: oi.selectedModifiers || [],
+          isTakeout: Boolean(oi.isTakeout),
+          packagingFee: oi.isTakeout ? oi.packagingFee || 0 : 0,
           status: 'pendiente',
         })),
         waiterName: staffName,

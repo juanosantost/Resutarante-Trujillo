@@ -18,6 +18,11 @@ import {
 } from '../../utils/productUtils';
 import { getVisibleOrderModifiers } from '../../utils/orderModifierUtils';
 import {
+  applyPackagingFeeToSelection,
+  applyTakeoutToggleToSelection,
+} from '../../utils/packagingUtils';
+import { OrderItemPackagingControl } from './OrderItemPackagingControl';
+import {
   formatOrderDestinationLabel,
   resolveRoundDestination,
 } from '../../utils/orderDestinationUtils';
@@ -271,6 +276,7 @@ export const AddRoundModal: React.FC<AddRoundModalProps> = ({
         );
         const existingIdx = prev.findIndex((c) => {
           if (c.productId !== item.id) return false;
+          if (c.isTakeout) return false;
           if (c.notes || (c.adjustments && c.adjustments.length > 0)) return false;
           const cModIds = JSON.stringify(
             (c.selectedModifiers || []).map((m) => m.optionId).sort()
@@ -304,6 +310,7 @@ export const AddRoundModal: React.FC<AddRoundModalProps> = ({
       const existingIdx = prev.findIndex(
         (c) =>
           c.productId === item.id &&
+          !c.isTakeout &&
           !c.variant &&
           (!c.selectedModifiers || c.selectedModifiers.length === 0) &&
           (!c.adjustments || c.adjustments.length === 0) &&
@@ -396,6 +403,24 @@ export const AddRoundModal: React.FC<AddRoundModalProps> = ({
     setRoundCartItems((prev) => prev.filter((item) => item.lineItemId !== lineItemId));
   };
 
+  const handleToggleLineTakeout = (lineItemId: string, isTakeout: boolean) => {
+    setRoundCartItems((prev) =>
+      prev.map((item) => {
+        if (item.lineItemId !== lineItemId) return item;
+        const matchedProd = products.find((p) => p.id === item.productId);
+        return applyTakeoutToggleToSelection(item, isTakeout, matchedProd?.isDailyMenu);
+      })
+    );
+  };
+
+  const handleChangeLinePackagingFee = (lineItemId: string, rawValue: string) => {
+    setRoundCartItems((prev) =>
+      prev.map((item) =>
+        item.lineItemId === lineItemId ? applyPackagingFeeToSelection(item, rawValue) : item
+      )
+    );
+  };
+
   const cartItemCount = roundCartItems.reduce((acc, i) => acc + i.quantity, 0);
   const taxRate = getEffectiveTaxRate(currentBranch);
   const newRoundTotals = calculateOrderTotals(
@@ -467,6 +492,8 @@ export const AddRoundModal: React.FC<AddRoundModalProps> = ({
             selectedModifiers: c.selectedModifiers,
             adjustments: c.adjustments,
             effectiveRecipe: c.effectiveRecipe,
+            isTakeout: Boolean(c.isTakeout),
+            packagingFee: c.isTakeout ? c.packagingFee || 0 : 0,
           };
         }),
         destinationInput
@@ -1098,6 +1125,14 @@ export const AddRoundModal: React.FC<AddRoundModalProps> = ({
                           </button>
                         </div>
                       </div>
+
+                      {/* Empacar / Para llevar y costo adicional */}
+                      <OrderItemPackagingControl
+                        item={lineItem}
+                        isDailyMenu={products.find((p) => p.id === lineItem.productId)?.isDailyMenu}
+                        onToggleTakeout={handleToggleLineTakeout}
+                        onChangePackagingFee={handleChangeLinePackagingFee}
+                      />
 
                       {/* Nota para Cocina */}
                       {lineItem.notes && (

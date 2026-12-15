@@ -18,6 +18,11 @@ import {
 } from '../../utils/productUtils';
 import { getVisibleOrderModifiers } from '../../utils/orderModifierUtils';
 import {
+  applyPackagingFeeToSelection,
+  applyTakeoutToggleToSelection,
+} from '../../utils/packagingUtils';
+import { OrderItemPackagingControl } from './OrderItemPackagingControl';
+import {
   filterQuickSaleCategories,
   filterQuickSaleProducts,
   isCategoryVisibleInQuickSale,
@@ -427,6 +432,7 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
         );
         const existingIdx = prev.findIndex((c) => {
           if (c.productId !== item.id) return false;
+          if (c.isTakeout) return false;
           if (c.notes || (c.adjustments && c.adjustments.length > 0)) return false;
           const cModIds = JSON.stringify(
             (c.selectedModifiers || []).map((m) => m.optionId).sort()
@@ -459,6 +465,7 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
       const existingIdx = prev.findIndex(
         (c) =>
           c.productId === item.id &&
+          !c.isTakeout &&
           !c.variant &&
           (!c.selectedModifiers || c.selectedModifiers.length === 0) &&
           (!c.adjustments || c.adjustments.length === 0) &&
@@ -552,6 +559,24 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
     setCartItems((prev) => prev.filter((item) => item.lineItemId !== lineItemId));
   };
 
+  const handleToggleLineTakeout = (lineItemId: string, isTakeout: boolean) => {
+    setCartItems((prev) =>
+      prev.map((item) => {
+        if (item.lineItemId !== lineItemId) return item;
+        const matchedProd = products.find((p) => p.id === item.productId);
+        return applyTakeoutToggleToSelection(item, isTakeout, matchedProd?.isDailyMenu);
+      })
+    );
+  };
+
+  const handleChangeLinePackagingFee = (lineItemId: string, rawValue: string) => {
+    setCartItems((prev) =>
+      prev.map((item) =>
+        item.lineItemId === lineItemId ? applyPackagingFeeToSelection(item, rawValue) : item
+      )
+    );
+  };
+
   const cartItemCount = cartItems.reduce((acc, i) => acc + i.quantity, 0);
   const taxRate = getEffectiveTaxRate(currentBranch);
   const totals = calculateOrderTotals(
@@ -603,6 +628,8 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
             selectedModifiers: c.selectedModifiers,
             adjustments: c.adjustments,
             effectiveRecipe: c.effectiveRecipe,
+            isTakeout: Boolean(c.isTakeout),
+            packagingFee: c.isTakeout ? c.packagingFee || 0 : 0,
           };
         }),
         notes: notes.trim() || undefined,
@@ -1331,6 +1358,14 @@ export const QuickSaleModal: React.FC<QuickSaleModalProps> = ({
                               {formatCOP(line.totalPrice)}
                             </span>
                           </div>
+
+                          <OrderItemPackagingControl
+                            item={line}
+                            isDailyMenu={products.find((p) => p.id === line.productId)?.isDailyMenu}
+                            onToggleTakeout={handleToggleLineTakeout}
+                            onChangePackagingFee={handleChangeLinePackagingFee}
+                            compact
+                          />
 
                           <div className="flex items-center justify-between pt-1.5 border-t border-[#2d281e]/70">
                             <div className="flex items-center gap-1.5">

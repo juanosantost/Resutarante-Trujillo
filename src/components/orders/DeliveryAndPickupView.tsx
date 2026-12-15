@@ -824,6 +824,11 @@ export const DeliveryAndPickupView: React.FC = () => {
                                       Anulado
                                     </span>
                                   )}
+                                  {it.isTakeout && !isCancelled && (
+                                    <span className="px-1.5 py-0.2 rounded text-[9px] font-black bg-amber-950/70 text-amber-300 border border-amber-600/50 shrink-0">
+                                      Para llevar
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="flex items-center gap-1.5 shrink-0">
                                   <span className={`font-mono font-semibold shrink-0 ${isCancelled ? 'line-through text-red-400/70' : ''}`}>

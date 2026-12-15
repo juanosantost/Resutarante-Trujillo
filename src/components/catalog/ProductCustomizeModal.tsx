@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Product,
   ProductVariant,
@@ -14,6 +14,14 @@ import {
   formatProductPrice,
   calculateEffectiveRecipe,
 } from '../../utils/productUtils';
+import {
+  DAILY_MENU_COMPLETE_PACKAGING_FEE,
+  DAILY_MENU_NO_SOUP_PACKAGING_FEE,
+  doesDailyMenuSelectionHaveSoup,
+  getDefaultPackagingFeeForCustomization,
+  isDailyMenuTarget,
+  sanitizePackagingFee,
+} from '../../utils/packagingUtils';
 import { useToast } from '../../context/ToastContext';
 import { useRestaurant } from '../../context/RestaurantContext';
 import {
@@ -34,6 +42,7 @@ import {
   Edit3,
   Trash2,
   UtensilsCrossed,
+  Package,
 } from 'lucide-react';
 
 export interface ProductCustomizeModalProps {
@@ -168,6 +177,68 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
   const [quantity, setQuantity] = useState<number>(initialItem?.quantity || 1);
   const [notes, setNotes] = useState<string>(initialItem?.notes || '');
 
+  // Empacar / Para llevar & Costo de Empaque
+  const [isTakeout, setIsTakeout] = useState<boolean>(() => Boolean(initialItem?.isTakeout));
+  const [packagingFeeInput, setPackagingFeeInput] = useState<string>(() => {
+    if (!initialItem?.isTakeout) return '';
+    return initialItem.packagingFee && initialItem.packagingFee > 0
+      ? String(initialItem.packagingFee)
+      : '';
+  });
+  const [packagingFeeManualOverride, setPackagingFeeManualOverride] = useState<boolean>(false);
+
+  const isDailyMenuProduct = useMemo(
+    () =>
+      isDailyMenuTarget({
+        productId: product.id,
+        productName: product.name,
+        isDailyMenu: product.isDailyMenu,
+      }),
+    [product.id, product.name, product.isDailyMenu]
+  );
+
+  const dailyMenuHasSoup = useMemo(
+    () => (isDailyMenuProduct ? doesDailyMenuSelectionHaveSoup(allGroups, selectedModifierIds) : false),
+    [isDailyMenuProduct, allGroups, selectedModifierIds]
+  );
+
+  const autoPackagingFee = useMemo(
+    () =>
+      getDefaultPackagingFeeForCustomization({
+        product,
+        allGroups,
+        selectedModifierIds,
+      }),
+    [product, allGroups, selectedModifierIds]
+  );
+
+  useEffect(() => {
+    if (isTakeout && isDailyMenuProduct && !packagingFeeManualOverride) {
+      setPackagingFeeInput(autoPackagingFee > 0 ? String(autoPackagingFee) : '');
+    }
+  }, [isTakeout, isDailyMenuProduct, autoPackagingFee, packagingFeeManualOverride]);
+
+  const effectivePackagingFee = isTakeout ? sanitizePackagingFee(packagingFeeInput) : 0;
+
+  const handleToggleTakeout = (checked: boolean) => {
+    setIsTakeout(checked);
+    setPackagingFeeManualOverride(false);
+    if (checked) {
+      setPackagingFeeInput(autoPackagingFee > 0 ? String(autoPackagingFee) : '');
+    } else {
+      setPackagingFeeInput('');
+    }
+  };
+
+  const handlePackagingFeeInputChange = (raw: string) => {
+    setPackagingFeeManualOverride(true);
+    setPackagingFeeInput(raw);
+    const parsed = sanitizePackagingFee(raw);
+    if (parsed > 0 && !isTakeout) {
+      setIsTakeout(true);
+    }
+  };
+
   // Commercial Adjustments (Discounts & Surcharges line items)
   const [adjustments, setAdjustments] = useState<ProductAdjustment[]>(initialItem?.adjustments || []);
   const [showAddAdjustment, setShowAddAdjustment] = useState<boolean>(false);
@@ -248,7 +319,8 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
       swapSurchargesList,
       quantity,
       adjustments,
-      omissionDiscountsTotal
+      omissionDiscountsTotal,
+      effectivePackagingFee
     );
   }, [
     product.price,
@@ -258,6 +330,7 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
     quantity,
     adjustments,
     omissionDiscountsTotal,
+    effectivePackagingFee,
   ]);
 
   // Validation
@@ -409,6 +482,8 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
       quantity,
       adjustments,
       notes: notes.trim(),
+      isTakeout,
+      packagingFee: effectivePackagingFee,
       unitPrice: priceBreakdown.unitPrice,
       totalPrice: priceBreakdown.totalPrice,
       prepStationId: product.prepStationId,
@@ -996,6 +1071,91 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
             )}
           </div>
 
+          {/* 4.5 EMPACAR / PARA LLEVAR Y COSTO DE EMPAQUE */}
+          <div
+            className={`p-4 rounded-2xl border space-y-3 shadow-md transition-colors ${
+              isTakeout
+                ? 'bg-amber-950/35 border-[#d4af37]/60'
+                : 'bg-[#1a1922] border-[#383124]'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <label
+                htmlFor="customize-takeout-checkbox"
+                className="inline-flex items-center gap-2.5 cursor-pointer select-none"
+              >
+                <input
+                  id="customize-takeout-checkbox"
+                  type="checkbox"
+                  checked={isTakeout}
+                  onChange={(e) => handleToggleTakeout(e.target.checked)}
+                  className="w-4 h-4 rounded accent-[#d4af37] cursor-pointer"
+                />
+                <span className="w-7 h-7 rounded-lg bg-[#2b2416] border border-[#d4af37]/40 text-[#d4af37] flex items-center justify-center">
+                  <Package className="w-4 h-4" />
+                </span>
+                <div>
+                  <span className="text-xs font-black text-[#fef3c7] block">
+                    Empacar / Para llevar
+                  </span>
+                  <span className="text-[11px] text-[#a8a29e] block">
+                    {isDailyMenuProduct
+                      ? `Almuerzo completo +${formatProductPrice(
+                          DAILY_MENU_COMPLETE_PACKAGING_FEE
+                        )} · Sin sopa +${formatProductPrice(DAILY_MENU_NO_SOUP_PACKAGING_FEE)}`
+                      : 'Activa si este producto va empacado para llevar'}
+                  </span>
+                </div>
+              </label>
+
+              <div className="flex items-center gap-2">
+                <label
+                  htmlFor="customize-packaging-fee"
+                  className="text-[11px] font-bold text-[#a8a29e]"
+                >
+                  Costo empaque ($ COP):
+                </label>
+                <input
+                  id="customize-packaging-fee"
+                  type="number"
+                  min={0}
+                  step={500}
+                  inputMode="numeric"
+                  placeholder={autoPackagingFee > 0 ? String(autoPackagingFee) : '0'}
+                  value={packagingFeeInput}
+                  onChange={(e) => handlePackagingFeeInputChange(e.target.value)}
+                  className="w-28 px-3 py-1.5 rounded-xl bg-[#121117] border border-[#383124] focus:border-[#d4af37] text-xs font-mono font-black text-[#d4af37] text-right focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {isTakeout && isDailyMenuProduct && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#383124] text-[11px]">
+                <span className="text-amber-300 font-semibold">
+                  {dailyMenuHasSoup
+                    ? `Almuerzo completo (con sopa): tarifa automática +${formatProductPrice(
+                        DAILY_MENU_COMPLETE_PACKAGING_FEE
+                      )} c/u`
+                    : `Almuerzo sin sopa: tarifa automática +${formatProductPrice(
+                        DAILY_MENU_NO_SOUP_PACKAGING_FEE
+                      )} c/u`}
+                </span>
+                {packagingFeeManualOverride && effectivePackagingFee !== autoPackagingFee && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPackagingFeeManualOverride(false);
+                      setPackagingFeeInput(String(autoPackagingFee));
+                    }}
+                    className="text-[10px] font-bold text-[#d4af37] underline cursor-pointer"
+                  >
+                    Usar valor sugerido ({formatProductPrice(autoPackagingFee)})
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
           {/* 5. NOTAS ESPECIALES PARA COCINA / COMANDA */}
           <div className="space-y-1.5">
             <label className="text-xs font-bold text-[#fef3c7]">
@@ -1048,6 +1208,11 @@ export const ProductCustomizeModal: React.FC<ProductCustomizeModalProps> = ({
                 {priceBreakdown.omissionDiscounts > 0 && (
                   <span className="text-emerald-400 font-bold">
                     (-{formatProductPrice(priceBreakdown.omissionDiscounts)} sin opción)
+                  </span>
+                )}
+                {priceBreakdown.packagingFee > 0 && (
+                  <span className="text-amber-300 font-bold">
+                    (+{formatProductPrice(priceBreakdown.packagingFee)} empaque)
                   </span>
                 )}
                 <span>· Unit: {formatProductPrice(priceBreakdown.unitPrice)}</span>
