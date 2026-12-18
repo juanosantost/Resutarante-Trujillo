@@ -197,31 +197,38 @@ export async function reconcileGoogleUser(params: {
     // 1. Buscar por uid o id
     const byUid = await getUserByUid(params.uid);
     if (byUid) {
-      if (!byUid.isActive && !isOwner) return null;
+      if ((!byUid.isActive || byUid.isDeleted) && !isOwner) return null;
       return await upsertUserDocument(byUid.id, { lastLoginAt: now }, true);
     }
 
     const byId = await getUserById(params.uid);
     if (byId) {
-      if (!byId.isActive && !isOwner) return null;
+      if ((!byId.isActive || byId.isDeleted) && !isOwner) return null;
       return await upsertUserDocument(byId.id, { firebaseUid: params.uid, lastLoginAt: now }, true);
     }
 
-    // 2. Buscar por email en la tabla de usuarios
+    // 2. Buscar por email normalizado en la tabla de usuarios
     const rows = await db
       .select()
       .from(users)
-      .where(sql`lower(${users.email}) = ${emailLower}`)
+      .where(sql`lower(trim(${users.email})) = ${emailLower}`)
       .limit(1);
 
     if (rows[0]) {
       const existing = rowToUser(rows[0]);
       if ((!existing.isActive || existing.isDeleted) && !isOwner) return null;
-      return await upsertUserDocument(
-        existing.id,
-        { firebaseUid: params.uid, lastLoginAt: now },
-        true
-      );
+      try {
+        return await upsertUserDocument(
+          existing.id,
+          { firebaseUid: params.uid, lastLoginAt: now },
+          true
+        );
+      } catch (conflictErr) {
+        // Si dos solicitudes simultáneas ya actualizaron el uid, devolver el registro actualizado
+        const refreshed = await getUserById(existing.id);
+        if (refreshed) return refreshed;
+        throw conflictErr;
+      }
     }
 
     // 3. Si no está registrado y no es el dueño principal, denegar acceso

@@ -1,8 +1,10 @@
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
 import {
   onAuthStateChanged,
   User as FirebaseUser,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   GoogleAuthProvider,
   signOut,
 } from 'firebase/auth';
@@ -147,6 +149,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [currentBranchId, setCurrentBranchId] = useState<string>('sede-buga');
   const [allUsers, setAllUsers] = useState<ColmenaUser[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const googleExchangeInFlightRef = useRef<Promise<{ user: ColmenaUser; sessionToken: string }> | null>(null);
 
   const saveUserSession = useCallback((user: ColmenaUser, sessionToken?: string) => {
     if (sessionToken) {
@@ -242,28 +245,67 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     void restoreSession();
 
+    const exchangeFirebaseUser = async (fbUser: FirebaseUser) => {
+      if (googleExchangeInFlightRef.current) {
+        return await googleExchangeInFlightRef.current;
+      }
+      const task = (async () => {
+        const idToken = await fbUser.getIdToken(true);
+        const res = await fetch('/api/auth/google', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+        });
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          if (res.status === 403) {
+            await signOut(auth).catch(() => {});
+            clearUserSession();
+          }
+          throw new Error(
+            errBody?.error ||
+              'Acceso no autorizado. Este correo electrónico no está autorizado en Sistema Colmena.'
+          );
+        }
+        return (await res.json()) as { user: ColmenaUser; sessionToken: string };
+      })();
+
+      googleExchangeInFlightRef.current = task;
+      try {
+        return await task;
+      } finally {
+        if (googleExchangeInFlightRef.current === task) {
+          googleExchangeInFlightRef.current = null;
+        }
+      }
+    };
+
+    // Procesar resultado si regresó de un signInWithRedirect (navegadores con bloqueo de popups)
+    void getRedirectResult(auth)
+      .then(async (redirectRes) => {
+        if (!active || !redirectRes?.user || getStoredSessionToken()) return;
+        const data = await exchangeFirebaseUser(redirectRes.user);
+        if (active) {
+          saveUserSession(data.user, data.sessionToken);
+        }
+      })
+      .catch((err) => {
+        console.warn('Google redirect result note:', err);
+      });
+
     // Escuchar sesión Google de Firebase Auth si está activa
     const unsubscribeAuth = onAuthStateChanged(
       auth,
       async (fbUser) => {
         if (!active) return;
         setFirebaseUser(fbUser);
-        if (fbUser && !getStoredSessionToken()) {
+        if (fbUser && !getStoredSessionToken() && !googleExchangeInFlightRef.current) {
           try {
-            const idToken = await fbUser.getIdToken();
-            const res = await fetch('/api/auth/google', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${idToken}`,
-              },
-            });
-            if (active && res.ok) {
-              const data = (await res.json()) as { user: ColmenaUser; sessionToken: string };
+            const data = await exchangeFirebaseUser(fbUser);
+            if (active) {
               saveUserSession(data.user, data.sessionToken);
-            } else if (active && res.status === 403) {
-              await signOut(auth).catch(() => {});
-              clearUserSession();
             }
           } catch (err) {
             console.warn('Google session sync warning:', err);
@@ -352,27 +394,70 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Iniciar sesión con Google (verificado en backend via firebase-admin + PostgreSQL)
   const loginGoogle = async () => {
     const provider = new GoogleAuthProvider();
-    const result = await signInWithPopup(auth, provider);
-    const idToken = await result.user.getIdToken();
+    provider.setCustomParameters({ prompt: 'select_account' });
 
-    const res = await fetch('/api/auth/google', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
-    });
-
-    if (!res.ok) {
-      await signOut(auth).catch(() => {});
-      const errBody = await res.json().catch(() => ({}));
+    let fbUser: FirebaseUser;
+    try {
+      const result = await signInWithPopup(auth, provider);
+      fbUser = result.user;
+    } catch (popupErr: any) {
+      const code = String(popupErr?.code || '');
+      if (code === 'auth/popup-blocked') {
+        const isStandalone = typeof window !== 'undefined' && window.self === window.top;
+        if (isStandalone) {
+          await signInWithRedirect(auth, provider);
+          return;
+        }
+        throw new Error(
+          'El navegador bloqueó la ventana emergente de Google. Permite ventanas emergentes o ingresa con tu correo/cédula arriba.'
+        );
+      }
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        throw new Error('Se cerró la ventana de Google antes de completar el inicio de sesión.');
+      }
+      if (code === 'auth/unauthorized-domain') {
+        throw new Error(
+          'Este dominio no permite ventana de Google Auth; ingresa directamente con tu correo registrado o número de cédula en el campo superior.'
+        );
+      }
       throw new Error(
-        errBody?.error ||
-          'Acceso no autorizado. Este correo electrónico no está autorizado en Sistema Colmena.'
+        popupErr?.message ||
+          'No se pudo iniciar sesión con Google. Puedes ingresar directamente con tu correo o cédula arriba.'
       );
     }
 
-    const data = (await res.json()) as { user: ColmenaUser; sessionToken: string };
+    const exchangeTask = (async () => {
+      const idToken = await fbUser.getIdToken(true);
+      const res = await fetch('/api/auth/google', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+      });
+
+      if (!res.ok) {
+        await signOut(auth).catch(() => {});
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(
+          errBody?.error ||
+            'Acceso no autorizado. Este correo electrónico no está autorizado en Sistema Colmena.'
+        );
+      }
+
+      return (await res.json()) as { user: ColmenaUser; sessionToken: string };
+    })();
+
+    googleExchangeInFlightRef.current = exchangeTask;
+    let data: { user: ColmenaUser; sessionToken: string };
+    try {
+      data = await exchangeTask;
+    } finally {
+      if (googleExchangeInFlightRef.current === exchangeTask) {
+        googleExchangeInFlightRef.current = null;
+      }
+    }
+
     saveUserSession(data.user, data.sessionToken);
     if (
       data.user.authorizedBranchIds &&

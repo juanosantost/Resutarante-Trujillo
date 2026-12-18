@@ -51,6 +51,11 @@ interface AliveWebSocket extends WebSocket {
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '6mb' }));
+  app.use((_req, res, next) => {
+    // Permite que el popup de Google Sign-In cierre y devuelva el token en todos los navegadores
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    next();
+  });
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws' });
@@ -161,8 +166,16 @@ async function startServer() {
       let decoded;
       try {
         decoded = await adminAuth.verifyIdToken(idToken);
-      } catch {
-        res.status(401).json({ error: 'Token de Google inválido o expirado.' });
+      } catch (verifyErr: any) {
+        console.error(
+          'Google verifyIdToken failed:',
+          verifyErr?.code || 'unknown',
+          verifyErr?.message || verifyErr
+        );
+        res.status(401).json({
+          error:
+            'No se pudo validar tu sesión de Google. Intenta nuevamente o ingresa con tu correo/cédula.',
+        });
         return;
       }
 
