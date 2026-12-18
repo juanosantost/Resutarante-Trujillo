@@ -134,6 +134,39 @@ function mapBranchesFromRaw(rawList: Array<Record<string, unknown>>): Branch[] {
   );
 }
 
+async function parseAuthApiResponse<T>(
+  res: Response,
+  fallback404Or403Message: string
+): Promise<T> {
+  const contentType = res.headers.get('content-type') || '';
+  const isJson = contentType.toLowerCase().includes('application/json');
+
+  if (!isJson) {
+    throw new Error(
+      'No se pudo conectar con el servidor de Cloud SQL desde esta dirección. Verifica que estés abriendo la versión publicada actualizada o recarga la página.'
+    );
+  }
+
+  const body = (await res.json().catch(() => null)) as (Record<string, unknown> & T) | null;
+  if (!res.ok) {
+    if (res.status >= 500) {
+      throw new Error(
+        (typeof body?.error === 'string' && body.error) ||
+          'Error temporal conectando con Cloud SQL. Intenta nuevamente en unos segundos.'
+      );
+    }
+    throw new Error(
+      (typeof body?.error === 'string' && body.error) || fallback404Or403Message
+    );
+  }
+
+  if (!body) {
+    throw new Error('Respuesta vacía del servidor al iniciar sesión. Intenta nuevamente.');
+  }
+
+  return body as T;
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [currentUser, setCurrentUser] = useState<ColmenaUser | null>(() => {
@@ -258,18 +291,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             Authorization: `Bearer ${idToken}`,
           },
         });
-        if (!res.ok) {
-          const errBody = await res.json().catch(() => ({}));
-          if (res.status === 403) {
-            await signOut(auth).catch(() => {});
-            clearUserSession();
-          }
-          throw new Error(
-            errBody?.error ||
-              'Acceso no autorizado. Este correo electrónico no está autorizado en Sistema Colmena.'
-          );
+        if (!res.ok && res.status === 403) {
+          await signOut(auth).catch(() => {});
+          clearUserSession();
         }
-        return (await res.json()) as { user: ColmenaUser; sessionToken: string };
+        return await parseAuthApiResponse<{ user: ColmenaUser; sessionToken: string }>(
+          res,
+          'Acceso no autorizado. Este correo electrónico no está autorizado en Sistema Colmena.'
+        );
       })();
 
       googleExchangeInFlightRef.current = task;
@@ -438,14 +467,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       if (!res.ok) {
         await signOut(auth).catch(() => {});
-        const errBody = await res.json().catch(() => ({}));
-        throw new Error(
-          errBody?.error ||
-            'Acceso no autorizado. Este correo electrónico no está autorizado en Sistema Colmena.'
-        );
       }
 
-      return (await res.json()) as { user: ColmenaUser; sessionToken: string };
+      return await parseAuthApiResponse<{ user: ColmenaUser; sessionToken: string }>(
+        res,
+        'Acceso no autorizado. Este correo electrónico no está autorizado en Sistema Colmena.'
+      );
     })();
 
     googleExchangeInFlightRef.current = exchangeTask;
@@ -479,15 +506,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       body: JSON.stringify({ identifier: term }),
     });
 
-    if (!res.ok) {
-      const errBody = await res.json().catch(() => ({}));
-      throw new Error(
-        errBody?.error ||
-          'Usuario no registrado en el sistema. Debe estar registrado en el módulo de usuarios por un administrador.'
-      );
-    }
-
-    const data = (await res.json()) as { user: ColmenaUser; sessionToken: string };
+    const data = await parseAuthApiResponse<{ user: ColmenaUser; sessionToken: string }>(
+      res,
+      'Usuario no registrado en el sistema. Debe estar registrado en el módulo de usuarios por un administrador.'
+    );
     saveUserSession(data.user, data.sessionToken);
     if (
       data.user.authorizedBranchIds &&
