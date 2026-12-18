@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import { doc, getDoc, setDoc } from 'firebase/firestore';
-import { db } from '../services/firebase';
+import { db, doc, onSnapshot, setDoc } from '../services/sqlRealtimeClient';
+import { useAuth } from './AuthContext';
 import { AppView } from '../components/layout/AppLayout';
 import {
   MenuConfig,
@@ -12,8 +12,8 @@ import {
 import { normalizeUserRole } from '../utils/auth';
 
 const STORAGE_KEY = 'colmena_menu_config_v1';
-const FIRESTORE_SETTINGS_COLLECTION = 'system_settings';
-const FIRESTORE_MENU_DOC = 'menu_config';
+const SETTINGS_COLLECTION = 'system_settings';
+const MENU_DOC = 'menu_config';
 
 enum OperationType {
   CREATE = 'create',
@@ -24,19 +24,19 @@ enum OperationType {
   WRITE = 'write',
 }
 
-interface FirestoreErrorInfo {
+interface SyncErrorInfo {
   error: string;
   operationType: OperationType;
   path: string | null;
 }
 
-function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
-  const errInfo: FirestoreErrorInfo = {
+function handleSyncError(error: unknown, operationType: OperationType, path: string | null) {
+  const errInfo: SyncErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     operationType,
     path,
   };
-  console.warn('Firestore MenuConfig notice: ', JSON.stringify(errInfo));
+  console.warn('MenuConfig sync notice: ', JSON.stringify(errInfo));
 }
 
 interface MenuConfigContextType {
@@ -59,6 +59,8 @@ interface MenuConfigContextType {
 const MenuConfigContext = createContext<MenuConfigContextType | undefined>(undefined);
 
 export const MenuConfigProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { isAuthenticated } = useAuth();
+
   // Cargar estado inicial desde localStorage para evitar parpadeos
   const [menuConfig, setMenuConfig] = useState<MenuConfig>(() => {
     try {
@@ -66,7 +68,6 @@ export const MenuConfigProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       if (stored) {
         const parsed = JSON.parse(stored);
         if (parsed && Array.isArray(parsed.sections) && Array.isArray(parsed.buttons)) {
-          // Fusionar con botones por defecto para garantizar que nuevas opciones existan
           const existingIds = new Set(parsed.buttons.map((b: any) => b.id));
           const missingDefaults = DEFAULT_MENU_CONFIG.buttons.filter((b) => !existingIds.has(b.id));
           return {
@@ -81,16 +82,17 @@ export const MenuConfigProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     return DEFAULT_MENU_CONFIG;
   });
 
-  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isSaving, setIsSaving] = useState<boolean>(false);
 
-  // Cargar configuración global de menú una sola vez (sin listener permanente onSnapshot)
+  // Sincronización en tiempo real de configuración de menú vía Cloud SQL + WebSocket
   useEffect(() => {
-    let active = true;
-    const docRef = doc(db, FIRESTORE_SETTINGS_COLLECTION, FIRESTORE_MENU_DOC);
-    getDoc(docRef)
-      .then((snapshot) => {
-        if (!active) return;
+    if (!isAuthenticated) return;
+    setIsLoading(true);
+    const docRef = doc(db, SETTINGS_COLLECTION, MENU_DOC);
+    const unsub = onSnapshot(
+      docRef,
+      (snapshot) => {
         setIsLoading(false);
         if (snapshot.exists()) {
           const data = snapshot.data() as MenuConfig;
@@ -112,17 +114,17 @@ export const MenuConfigProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             } catch {}
           }
         }
-      })
-      .catch((error) => {
-        if (!active) return;
+      },
+      (error) => {
         setIsLoading(false);
-        handleFirestoreError(error, OperationType.GET, `${FIRESTORE_SETTINGS_COLLECTION}/${FIRESTORE_MENU_DOC}`);
-      });
+        handleSyncError(error, OperationType.GET, `${SETTINGS_COLLECTION}/${MENU_DOC}`);
+      }
+    );
 
     return () => {
-      active = false;
+      unsub();
     };
-  }, []);
+  }, [isAuthenticated]);
 
   // Guardar configuración completa en Firestore y localStorage
   const saveMenuConfig = async (newConfig: MenuConfig, staffName: string = 'Administrador') => {
@@ -140,10 +142,10 @@ export const MenuConfigProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     } catch {}
 
     try {
-      const docRef = doc(db, FIRESTORE_SETTINGS_COLLECTION, FIRESTORE_MENU_DOC);
-      await setDoc(docRef, payload, { merge: true });
+      const docRef = doc(db, SETTINGS_COLLECTION, MENU_DOC);
+      await setDoc(docRef, payload as unknown as Record<string, unknown>, { merge: true });
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `${FIRESTORE_SETTINGS_COLLECTION}/${FIRESTORE_MENU_DOC}`);
+      handleSyncError(error, OperationType.WRITE, `${SETTINGS_COLLECTION}/${MENU_DOC}`);
       throw error;
     } finally {
       setIsSaving(false);

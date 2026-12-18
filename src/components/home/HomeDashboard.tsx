@@ -19,8 +19,7 @@ import { formatCOP, formatColombiaDateTime } from '../../utils/calculations';
 import { formatModifiersDisplaySummary } from '../../utils/orderModifierUtils';
 import { getUpcomingSeparadosAlert } from '../../utils/creditAndLayawayUtils';
 import { normalizeUserRole } from '../../utils/auth';
-import { db } from '../../services/firebase';
-import { doc, updateDoc } from 'firebase/firestore';
+import { db, doc, updateDoc } from '../../services/sqlRealtimeClient';
 
 // Modales integrados del sistema
 import { AddRoundModal } from '../modals/AddRoundModal';

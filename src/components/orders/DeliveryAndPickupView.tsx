@@ -20,8 +20,8 @@ import {
   InventoryMovement,
 } from '../../types';
 import { formatCOP, formatColombiaDateTime } from '../../utils/calculations';
-import { db, handleFirestoreError, OperationType } from '../../services/firebase';
-import { doc, updateDoc, setDoc, collection } from 'firebase/firestore';
+import { handleFirestoreError, OperationType } from '../../services/firebase';
+import { db, doc, updateDoc, setDoc, collection } from '../../services/sqlRealtimeClient';
 import { AddRoundModal } from '../modals/AddRoundModal';
 import { NewOrderModal } from '../modals/NewOrderModal';
 import {

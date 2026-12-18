@@ -245,7 +245,7 @@ const MainAppContent: React.FC = () => {
     return (
       <Loader
         message="SISTEMA COLMENA RESTAURANTE"
-        subtext="Conectando a Cloud Firestore en Colombia (America/Bogota)..."
+        subtext="Conectando a Cloud SQL en tiempo real (America/Bogota)..."
         fullScreen={true}
       />
     );

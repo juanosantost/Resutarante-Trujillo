@@ -1,16 +1,16 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
 import {
+  getFirestore,
   initializeFirestore,
   persistentLocalCache,
   persistentMultipleTabManager,
   setLogLevel,
-  doc,
-  getDocFromServer,
+  type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-// Silenciar advertencias internas repetitivas de reintento de conexión de Firestore SDK
+// Silenciar advertencias internas de Firestore SDK (usado únicamente en importación manual de respaldo)
 setLogLevel('silent');
 
 // Configuración híbrida: permite variables de entorno en Vercel (VITE_FIREBASE_*)
@@ -28,19 +28,32 @@ const resolvedFirebaseConfig = {
     import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || firebaseConfig.messagingSenderId,
 };
 
-// Inicializar la aplicación Firebase con la configuración resuelta
+// Inicializar la aplicación Firebase (autenticación Google)
 const app = initializeApp(resolvedFirebaseConfig);
 
-// Base de datos Firestore con el ID de base de datos específico y caché persistente
-export const db = initializeFirestore(
-  app,
-  {
-    localCache: persistentLocalCache({
-      tabManager: persistentMultipleTabManager(),
-    }),
-  },
-  resolvedFirebaseConfig.firestoreDatabaseId
-);
+let legacyFirestoreInstance: Firestore | null = null;
+
+// Inicialización diferida de Firestore conectada al caché IndexedDB persistente del navegador:
+// 0 lecturas en la operación diaria sobre Cloud SQL, pero permite rescatar datos cacheados localmente
+// o importar desde Firestore online cuando el administrador lo solicita.
+export function getLegacyFirestoreDb(): Firestore {
+  if (!legacyFirestoreInstance) {
+    try {
+      legacyFirestoreInstance = initializeFirestore(
+        app,
+        {
+          localCache: persistentLocalCache({
+            tabManager: persistentMultipleTabManager(),
+          }),
+        },
+        resolvedFirebaseConfig.firestoreDatabaseId
+      );
+    } catch {
+      legacyFirestoreInstance = getFirestore(app, resolvedFirebaseConfig.firestoreDatabaseId);
+    }
+  }
+  return legacyFirestoreInstance;
+}
 
 export const auth = getAuth(app);
 

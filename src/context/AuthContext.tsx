@@ -6,22 +6,25 @@ import {
   GoogleAuthProvider,
   signOut,
 } from 'firebase/auth';
+import { auth } from '../services/firebase';
 import {
   collection,
-  doc,
-  getDoc,
-  getDocFromServer,
-  getDocs,
-  getDocsFromServer,
-  setDoc,
-  updateDoc,
+  db,
   deleteDoc,
+  doc,
+  getStoredSessionToken,
   onSnapshot,
-  query,
-  where,
-} from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../services/firebase';
-import { ColmenaUser, UserRole, Branch, ReceiptConfig, BranchPrintConfig, DEFAULT_BRANCH_PRINT_CONFIG } from '../types';
+  setDoc,
+  setStoredSessionToken,
+  updateDoc,
+} from '../services/sqlRealtimeClient';
+import {
+  ColmenaUser,
+  UserRole,
+  Branch,
+  ReceiptConfig,
+  DEFAULT_BRANCH_PRINT_CONFIG,
+} from '../types';
 import { canUserAccessBranch, canUserAccessModule, normalizeUserRole } from '../utils/auth';
 import { estimateDataUrlSizeBytes } from '../utils/imageUtils';
 import {
@@ -117,6 +120,18 @@ export const DEFAULT_ADMIN_USER: ColmenaUser = {
   phone: '31546040990',
 };
 
+function mapBranchesFromRaw(rawList: Array<Record<string, unknown>>): Branch[] {
+  return rawList.map((raw) =>
+    preserveBranchDocumentFromFirestore(raw, String(raw.id || 'sede-buga'), {
+      receiptConfig: {
+        ...DEFAULT_RECEIPT_CONFIG,
+        prefix: 'RES-',
+      },
+      printConfig: DEFAULT_BRANCH_PRINT_CONFIG,
+    })
+  );
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [currentUser, setCurrentUser] = useState<ColmenaUser | null>(() => {
@@ -127,181 +142,170 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return null;
     }
   });
+  const [hasSessionToken, setHasSessionToken] = useState<boolean>(() => Boolean(getStoredSessionToken()));
   const [branches, setBranches] = useState<Branch[]>(INITIAL_BRANCHES);
   const [currentBranchId, setCurrentBranchId] = useState<string>('sede-buga');
   const [allUsers, setAllUsers] = useState<ColmenaUser[]>([]);
-  const [isLoading, setIsLoading] = useState<boolean>(() => {
-    try {
-      return !localStorage.getItem('colmena_logged_user');
-    } catch {
-      return true;
-    }
-  });
+  const [isLoading, setIsLoading] = useState<boolean>(true);
 
-  // 1. Escuchar cambios de autenticación en Firebase (con timeout de seguridad para evitar bloqueo de carga)
+  const saveUserSession = useCallback((user: ColmenaUser, sessionToken?: string) => {
+    if (sessionToken) {
+      setStoredSessionToken(sessionToken);
+      setHasSessionToken(true);
+    }
+    setCurrentUser(user);
+    try {
+      localStorage.setItem('colmena_logged_user', JSON.stringify(user));
+    } catch (e) {
+      console.warn('Could not save user session', e);
+    }
+  }, []);
+
+  const clearUserSession = useCallback(() => {
+    setStoredSessionToken(null);
+    setHasSessionToken(false);
+    setCurrentUser(null);
+    try {
+      localStorage.removeItem('colmena_logged_user');
+    } catch (e) {
+      console.warn('Could not remove user session', e);
+    }
+  }, []);
+
+  // 1. Validar / restaurar sesión en Cloud SQL al iniciar
   useEffect(() => {
+    let active = true;
     const safetyTimer = setTimeout(() => {
-      setIsLoading(false);
-    }, 900);
+      if (active) setIsLoading(false);
+    }, 1500);
+
+    async function restoreSession() {
+      try {
+        // Cargar metadatos públicos de sucursales para la pantalla de login
+        const metaRes = await fetch('/api/public/login-meta');
+        if (active && metaRes.ok) {
+          const meta = (await metaRes.json()) as { branches?: Array<Record<string, unknown>> };
+          if (Array.isArray(meta.branches) && meta.branches.length > 0) {
+            setBranches(mapBranchesFromRaw(meta.branches));
+          }
+        }
+      } catch {
+        // Ignorar si red aún está inicializando
+      }
+
+      const existingToken = getStoredSessionToken();
+      if (existingToken) {
+        try {
+          const res = await fetch('/api/auth/session', {
+            headers: { Authorization: `Bearer ${existingToken}` },
+          });
+          if (active && res.ok) {
+            const data = (await res.json()) as { user: ColmenaUser };
+            if (data?.user) {
+              saveUserSession(data.user, existingToken);
+            }
+          } else if (active && res.status === 401) {
+            clearUserSession();
+          }
+        } catch {
+          // Mantener sesión en caso de corte temporal
+        }
+      } else {
+        // Migración transparente: si el terminal tenía un usuario guardado antes de Cloud SQL,
+        // renovar automáticamente su token de sesión en PostgreSQL
+        try {
+          const savedRaw = localStorage.getItem('colmena_logged_user');
+          if (savedRaw) {
+            const parsed = JSON.parse(savedRaw) as ColmenaUser;
+            const identifier = parsed?.email || parsed?.documentNumber;
+            if (identifier) {
+              const res = await fetch('/api/auth/login-identifier', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ identifier }),
+              });
+              if (active && res.ok) {
+                const data = (await res.json()) as { user: ColmenaUser; sessionToken: string };
+                saveUserSession(data.user, data.sessionToken);
+              } else if (active) {
+                clearUserSession();
+              }
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (active) setIsLoading(false);
+    }
+
+    void restoreSession();
+
+    // Escuchar sesión Google de Firebase Auth si está activa
     const unsubscribeAuth = onAuthStateChanged(
       auth,
       async (fbUser) => {
+        if (!active) return;
         setFirebaseUser(fbUser);
-        if (!fbUser) {
-          // Si no hay sesión de Firebase activa y no hay credenciales en localStorage, cerrar sesión
-          const saved = localStorage.getItem('colmena_logged_user');
-          if (!saved) {
-            setCurrentUser(null);
-          }
-        } else {
+        if (fbUser && !getStoredSessionToken()) {
           try {
-            // Buscar perfil en colección /users por firebaseUid o email
-            const userDocRef = doc(db, 'users', fbUser.uid);
-            const userSnap = await getDoc(userDocRef);
-
-            if (userSnap.exists()) {
-              const userData = { ...userSnap.data(), id: userSnap.id } as ColmenaUser;
-              if (!userData.isActive && userData.email !== 'juan.santos.ieci@gmail.com') {
-                await signOut(auth).catch(() => {});
-                setCurrentUser(null);
-                setIsLoading(false);
-                return;
-              }
-              setCurrentUser(userData);
-              await updateDoc(userDocRef, {
-                lastLoginAt: new Date().toISOString(),
-              }).catch(() => {});
-            } else {
-              // Verificar si existe por email
-              const emailLower = fbUser.email?.toLowerCase() || '';
-              const q = query(collection(db, 'users'), where('email', '==', emailLower));
-              const querySnap = await getDocs(q);
-              if (!querySnap.empty) {
-                const matchedDoc = querySnap.docs[0];
-                const userData = { ...matchedDoc.data(), id: matchedDoc.id } as ColmenaUser;
-                setCurrentUser(userData);
-                await updateDoc(doc(db, 'users', matchedDoc.id), {
-                  firebaseUid: fbUser.uid,
-                  lastLoginAt: new Date().toISOString(),
-                }).catch(() => {});
-              } else {
-                // Si no está autorizado y no es el dueño, denegar acceso
-                if (emailLower !== 'juan.santos.ieci@gmail.com') {
-                  await signOut(auth).catch(() => {});
-                  setCurrentUser(null);
-                  setIsLoading(false);
-                  return;
-                }
-                // Verificar primero en servidor si ya existe usr-admin-principal o por correo antes de crear
-                try {
-                  const serverEmailSnap = await getDocsFromServer(q);
-                  if (!serverEmailSnap.empty) {
-                    const matchedDoc = serverEmailSnap.docs[0];
-                    const userData = { ...matchedDoc.data(), id: matchedDoc.id } as ColmenaUser;
-                    setCurrentUser(userData);
-                    setIsLoading(false);
-                    return;
-                  }
-                  const principalSnap = await getDocFromServer(doc(db, 'users', 'usr-admin-principal'));
-                  if (principalSnap.exists()) {
-                    const userData = { ...principalSnap.data(), id: principalSnap.id } as ColmenaUser;
-                    setCurrentUser(userData);
-                    setIsLoading(false);
-                    return;
-                  }
-                  // Solo crear si el servidor confirma que no existe ningún registro del propietario
-                  const newUser: ColmenaUser = {
-                    ...DEFAULT_ADMIN_USER,
-                    id: fbUser.uid,
-                    firebaseUid: fbUser.uid,
-                    fullName: fbUser.displayName || DEFAULT_ADMIN_USER.fullName,
-                    createdAt: new Date().toISOString(),
-                    lastLoginAt: new Date().toISOString(),
-                  };
-                  await setDoc(userDocRef, newUser).catch(() => {});
-                  setCurrentUser(newUser);
-                } catch {
-                  // Si no hay conexión al servidor, no sobrescribir ni duplicar registros
-                  if (!currentUser) {
-                    setCurrentUser({
-                      ...DEFAULT_ADMIN_USER,
-                      firebaseUid: fbUser.uid || DEFAULT_ADMIN_USER.firebaseUid,
-                    });
-                  }
-                }
-              }
+            const idToken = await fbUser.getIdToken();
+            const res = await fetch('/api/auth/google', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${idToken}`,
+              },
+            });
+            if (active && res.ok) {
+              const data = (await res.json()) as { user: ColmenaUser; sessionToken: string };
+              saveUserSession(data.user, data.sessionToken);
+            } else if (active && res.status === 403) {
+              await signOut(auth).catch(() => {});
+              clearUserSession();
             }
           } catch (err) {
-            console.warn('Handling auth user profile fetch:', err);
-            // Fallback al usuario autorizado (solo en memoria, sin sobrescribir Firestore)
-            if (!currentUser) {
-              setCurrentUser({
-                ...DEFAULT_ADMIN_USER,
-                firebaseUid: fbUser.uid || DEFAULT_ADMIN_USER.firebaseUid,
-              });
-            }
+            console.warn('Google session sync warning:', err);
           }
         }
-        setIsLoading(false);
       },
       (error) => {
         console.warn('Firebase auth state listener warning:', error);
-        setIsLoading(false);
       }
     );
 
     return () => {
+      active = false;
       clearTimeout(safetyTimer);
       unsubscribeAuth();
     };
-  }, []);
+  }, [clearUserSession, saveUserSession]);
 
-  // 2. Carga única (sin listener permanente) de Sucursales (100% solo lectura — NUNCA sobrescribir datos reales)
+  // 2. Suscripción en tiempo real (WebSocket + Cloud SQL) a Sucursales y Usuarios una vez autenticado
   useEffect(() => {
-    let active = true;
-    async function loadBranchesOnce() {
-      try {
-        const snap = await getDocs(collection(db, 'branches'));
-        if (!active || (snap.empty && snap.metadata.fromCache)) return;
-        const list: Branch[] = [];
-        snap.forEach((d) => {
-          const raw = d.data();
-          list.push(
-            preserveBranchDocumentFromFirestore(raw, d.id, {
-              receiptConfig: {
-                ...DEFAULT_RECEIPT_CONFIG,
-                prefix: 'RES-',
-              },
-              printConfig: DEFAULT_BRANCH_PRINT_CONFIG,
-            })
-          );
-        });
-        if (list.length > 0) {
-          setBranches(list);
+    if (!currentUser || !hasSessionToken) return;
+
+    const unsubBranches = onSnapshot(
+      collection(db, 'branches'),
+      (snap) => {
+        const rawList: Array<Record<string, unknown>> = [];
+        snap.forEach((d) => rawList.push({ ...d.data(), id: d.id }));
+        if (rawList.length > 0) {
+          setBranches(mapBranchesFromRaw(rawList));
         }
-      } catch (error) {
-        console.warn('Aviso cargando sucursales desde Firestore:', error);
-      }
-    }
-    void loadBranchesOnce();
-    return () => {
-      active = false;
-    };
-  }, []);
+      },
+      (error) => console.warn('Aviso sincronizando sucursales:', error)
+    );
 
-  // 3. Carga única (sin listener permanente) de Usuarios del sistema (100% solo lectura — NUNCA sobrescribir datos reales)
-  useEffect(() => {
-    let active = true;
-    async function loadUsersOnce() {
-      try {
-        const snap = await getDocs(collection(db, 'users'));
-        if (!active || (snap.empty && snap.metadata.fromCache)) return;
+    const unsubUsers = onSnapshot(
+      collection(db, 'users'),
+      (snap) => {
         const list: ColmenaUser[] = [];
         snap.forEach((d) => list.push({ ...d.data(), id: d.id } as ColmenaUser));
         if (list.length > 0) {
           const sorted = list.sort((a, b) => (a.fullName || '').localeCompare(b.fullName || ''));
           setAllUsers(sorted);
-          // Sincronizar siempre el usuario en sesión (incluido localStorage) con los datos reales de Firestore
           setCurrentUser((prev) => {
             if (!prev) return prev;
             const reconciled = reconcileSessionUserWithFirestore(prev, sorted);
@@ -315,60 +319,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             return reconciled;
           });
         }
-      } catch (error) {
-        console.warn('Aviso cargando usuarios desde Firestore:', error);
-      }
-    }
-    void loadUsersOnce();
-    return () => {
-      active = false;
-    };
-  }, []);
+      },
+      (error) => console.warn('Aviso sincronizando usuarios:', error)
+    );
 
-  // Solo si el SERVIDOR confirma que la base de datos es nueva (sin db_initialized) y no existe
-  // ningún usuario en /users, registrar el administrador principal inicial.
-  useEffect(() => {
-    async function seedInitialUsersIfEmpty() {
-      try {
-        if (typeof window !== 'undefined' && localStorage.getItem('colmena_db_initialized_v1') === 'true') {
-          return;
-        }
-      } catch {
-        // ignore storage errors
-      }
-      try {
-        const markerSnap = await getDocFromServer(doc(db, 'system_settings', 'db_initialized'));
-        if (markerSnap.exists()) {
-          try {
-            localStorage.setItem('colmena_db_initialized_v1', 'true');
-          } catch {}
-          return;
-        }
-        const serverSnap = await getDocsFromServer(collection(db, 'users'));
-        if (serverSnap.empty) {
-          const principalCheck = await getDocFromServer(doc(db, 'users', DEFAULT_ADMIN_USER.id));
-          if (!principalCheck.exists()) {
-            console.log('Sembrando usuario administrador inicial en servidor vacío...');
-            const now = new Date().toISOString();
-            const adminUser: ColmenaUser = {
-              ...DEFAULT_ADMIN_USER,
-              createdAt: now,
-              lastLoginAt: now,
-            };
-            await setDoc(doc(db, 'users', adminUser.id), adminUser);
-          }
-        }
-      } catch (err) {
-        // Si el cliente está sin conexión o el servidor no responde, omitir siembra para preservar datos reales
-        console.warn('Skipping initial user seed (server verification unavailable):', err);
-      }
-    }
-    seedInitialUsersIfEmpty();
-  }, []);
+    return () => {
+      unsubBranches();
+      unsubUsers();
+    };
+  }, [currentUser?.id, hasSessionToken]);
 
   // Determinar sucursal actual y sucursales autorizadas
   const authorizedBranches = branches.filter((b) => {
-    if (!currentUser) return true; // Por defecto todas si no hay perfil asignado
+    if (!currentUser) return true;
     return canUserAccessBranch(currentUser, b.id);
   });
 
@@ -378,7 +341,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     branches[0] ||
     null;
 
-  // Cambiar sucursal validando autorización
   const handleSetCurrentBranchId = (branchId: string) => {
     if (!currentUser || canUserAccessBranch(currentUser, branchId)) {
       setCurrentBranchId(branchId);
@@ -387,158 +349,79 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const saveUserSession = (user: ColmenaUser) => {
-    setCurrentUser(user);
-    try {
-      localStorage.setItem('colmena_logged_user', JSON.stringify(user));
-    } catch (e) {
-      console.warn('Could not save user session', e);
-    }
-  };
-
-  const clearUserSession = () => {
-    setCurrentUser(null);
-    try {
-      localStorage.removeItem('colmena_logged_user');
-    } catch (e) {
-      console.warn('Could not remove user session', e);
-    }
-  };
-
-  // Iniciar sesión con Google
+  // Iniciar sesión con Google (verificado en backend via firebase-admin + PostgreSQL)
   const loginGoogle = async () => {
     const provider = new GoogleAuthProvider();
     const result = await signInWithPopup(auth, provider);
-    const user = result.user;
-    const emailLower = user.email?.toLowerCase() || '';
-    const isOwner = emailLower === 'juan.santos.ieci@gmail.com';
+    const idToken = await result.user.getIdToken();
 
-    // Verificar si ya tiene perfil o crearlo
-    const userDocRef = doc(db, 'users', user.uid);
-    const snap = await getDoc(userDocRef);
+    const res = await fetch('/api/auth/google', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+    });
 
-    if (snap.exists()) {
-      const u = { ...snap.data(), id: snap.id } as ColmenaUser;
-      if (!u.isActive && !isOwner) {
-        await signOut(auth);
-        throw new Error('Este usuario se encuentra inactivo.');
-      }
-      saveUserSession(u);
-      await updateDoc(userDocRef, {
-        lastLoginAt: new Date().toISOString(),
-      });
-    } else {
-      // Buscar por email
-      const q = query(collection(db, 'users'), where('email', '==', emailLower));
-      const qSnap = await getDocs(q);
-      if (!qSnap.empty) {
-        const doc0 = qSnap.docs[0];
-        const u = { ...doc0.data(), id: doc0.id } as ColmenaUser;
-        saveUserSession(u);
-        await updateDoc(doc(db, 'users', doc0.id), {
-          firebaseUid: user.uid,
-          lastLoginAt: new Date().toISOString(),
-        });
-      } else {
-        if (!isOwner) {
-          await signOut(auth);
-          throw new Error('Acceso no autorizado. Este correo electrónico no está autorizado en Sistema Colmena.');
-        }
-        // Verificar primero en servidor si ya existe el usuario principal antes de crear uno nuevo
-        const serverQSnap = await getDocsFromServer(q).catch(() => null);
-        if (serverQSnap && !serverQSnap.empty) {
-          const doc0 = serverQSnap.docs[0];
-          const u = { ...doc0.data(), id: doc0.id } as ColmenaUser;
-          saveUserSession(u);
-          await updateDoc(doc(db, 'users', doc0.id), {
-            firebaseUid: user.uid,
-            lastLoginAt: new Date().toISOString(),
-          }).catch(() => {});
-          return;
-        }
-        const principalSnap = await getDocFromServer(doc(db, 'users', DEFAULT_ADMIN_USER.id)).catch(() => null);
-        if (principalSnap && principalSnap.exists()) {
-          const u = { ...principalSnap.data(), id: principalSnap.id } as ColmenaUser;
-          saveUserSession(u);
-          await updateDoc(doc(db, 'users', principalSnap.id), {
-            firebaseUid: user.uid,
-            lastLoginAt: new Date().toISOString(),
-          }).catch(() => {});
-          return;
-        }
-        const newUser: ColmenaUser = {
-          ...DEFAULT_ADMIN_USER,
-          id: user.uid,
-          firebaseUid: user.uid,
-          fullName: user.displayName || DEFAULT_ADMIN_USER.fullName,
-          authorizedBranchIds: branches.map((b) => b.id),
-          createdAt: new Date().toISOString(),
-          lastLoginAt: new Date().toISOString(),
-        };
-        await setDoc(userDocRef, newUser);
-        saveUserSession(newUser);
-      }
+    if (!res.ok) {
+      await signOut(auth).catch(() => {});
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(
+        errBody?.error ||
+          'Acceso no autorizado. Este correo electrónico no está autorizado en Sistema Colmena.'
+      );
+    }
+
+    const data = (await res.json()) as { user: ColmenaUser; sessionToken: string };
+    saveUserSession(data.user, data.sessionToken);
+    if (
+      data.user.authorizedBranchIds &&
+      data.user.authorizedBranchIds.length > 0 &&
+      !data.user.authorizedBranchIds.includes(currentBranchId)
+    ) {
+      setCurrentBranchId(data.user.authorizedBranchIds[0]);
     }
   };
 
-  // Iniciar sesión con Correo o Número de Cédula
-  const loginWithIdentifier = async (identifier: string, password?: string): Promise<void> => {
-    const term = identifier.toLowerCase().trim();
+  // Iniciar sesión con Correo o Número de Cédula (validado en Cloud SQL PostgreSQL)
+  const loginWithIdentifier = async (identifier: string): Promise<void> => {
+    const term = identifier.trim();
     if (!term) throw new Error('Ingresa un correo electrónico o número de cédula.');
 
-    // Buscar en usuarios cargados (allUsers)
-    let matched = allUsers.find(
-      (u) =>
-        u.email.toLowerCase() === term ||
-        u.documentNumber === term ||
-        u.fullName.toLowerCase().includes(term)
-    );
+    const res = await fetch('/api/auth/login-identifier', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: term }),
+    });
 
-    if (!matched) {
-      // Buscar en Firestore /users por email o documento
-      try {
-        const qEmail = query(collection(db, 'users'), where('email', '==', term));
-        const snapEmail = await getDocs(qEmail);
-        if (!snapEmail.empty) {
-          const doc0 = snapEmail.docs[0];
-          matched = { ...doc0.data(), id: doc0.id } as ColmenaUser;
-        } else {
-          const qDoc = query(collection(db, 'users'), where('documentNumber', '==', term));
-          const snapDoc = await getDocs(qDoc);
-          if (!snapDoc.empty) {
-            const doc0 = snapDoc.docs[0];
-            matched = { ...doc0.data(), id: doc0.id } as ColmenaUser;
-          }
-        }
-      } catch (err) {
-        console.warn('Error querying user by identifier:', err);
-      }
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(
+        errBody?.error ||
+          'Usuario no registrado en el sistema. Debe estar registrado en el módulo de usuarios por un administrador.'
+      );
     }
 
-    if (!matched) {
-      throw new Error('Usuario no registrado en el sistema. Debe estar registrado en el módulo de usuarios por un administrador.');
-    }
-
-    if (matched.isDeleted) {
-      throw new Error('Este usuario se encuentra en la papelera de usuarios eliminados. Un administrador debe restablecerlo.');
-    }
-
-    if (!matched.isActive) {
-      throw new Error('Este usuario se encuentra inactivo en el sistema.');
-    }
-
-    saveUserSession(matched);
-    if (matched.authorizedBranchIds && matched.authorizedBranchIds.length > 0 && !matched.authorizedBranchIds.includes(currentBranchId)) {
-      setCurrentBranchId(matched.authorizedBranchIds[0]);
+    const data = (await res.json()) as { user: ColmenaUser; sessionToken: string };
+    saveUserSession(data.user, data.sessionToken);
+    if (
+      data.user.authorizedBranchIds &&
+      data.user.authorizedBranchIds.length > 0 &&
+      !data.user.authorizedBranchIds.includes(currentBranchId)
+    ) {
+      setCurrentBranchId(data.user.authorizedBranchIds[0]);
     }
   };
 
-  // Inicio de sesión directo como perfil del equipo (para terminal POS o selección de usuario)
+  // Cambio rápido de perfil del equipo (emite token de sesión válido para el perfil)
   const loginAsStaffProfile = (user: ColmenaUser) => {
-    saveUserSession(user);
-    if (user.authorizedBranchIds.length > 0 && !user.authorizedBranchIds.includes(currentBranchId)) {
-      setCurrentBranchId(user.authorizedBranchIds[0]);
-    }
+    const identifier = user.email || user.documentNumber || user.fullName;
+    void loginWithIdentifier(identifier).catch(() => {
+      saveUserSession(user);
+      if (user.authorizedBranchIds.length > 0 && !user.authorizedBranchIds.includes(currentBranchId)) {
+        setCurrentBranchId(user.authorizedBranchIds[0]);
+      }
+    });
   };
 
   // Cerrar sesión
@@ -552,7 +435,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     clearUserSession();
   };
 
-  // Procedimiento seguro para registrar el Primer Administrador
+  // Registrar el Primer Administrador si la base está vacía
   const bootstrapFirstAdmin = async ({
     fullName,
     documentNumber,
@@ -562,27 +445,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     documentNumber: string;
     email: string;
   }) => {
-    const adminId = firebaseUser ? firebaseUser.uid : `admin-${Date.now()}`;
-    const newAdmin: ColmenaUser = {
-      id: adminId,
-      firebaseUid: firebaseUser ? firebaseUser.uid : 'bootstrap-admin-uid',
-      fullName,
-      documentNumber,
-      email: email.toLowerCase().trim(),
-      role: 'administrador',
-      authorizedBranchIds: branches.map((b) => b.id),
-      isActive: true,
-      createdAt: new Date().toISOString(),
-      lastLoginAt: new Date().toISOString(),
-    };
+    const res = await fetch('/api/auth/bootstrap-admin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fullName, documentNumber, email }),
+    });
 
-    await setDoc(doc(db, 'users', adminId), newAdmin);
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody?.error || 'No se pudo registrar el administrador inicial.');
+    }
+
+    const data = (await res.json()) as { user: ColmenaUser; sessionToken: string };
+    saveUserSession(data.user, data.sessionToken);
     setAllUsers((prev) =>
-      [...prev.filter((u) => u.id !== adminId), newAdmin].sort((a, b) =>
+      [...prev.filter((u) => u.id !== data.user.id), data.user].sort((a, b) =>
         (a.fullName || '').localeCompare(b.fullName || '')
       )
     );
-    setCurrentUser(newAdmin);
   };
 
   // Crear nuevo usuario (Administrador)
@@ -608,9 +488,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       phone: data.phone?.trim() || '',
     };
 
-    await setDoc(doc(db, 'users', newId), userDoc);
+    await setDoc(doc(db, 'users', newId), userDoc as unknown as Record<string, unknown>);
     setAllUsers((prev) =>
-      [...prev, userDoc].sort((a, b) => (a.fullName || '').localeCompare(b.fullName || ''))
+      [...prev.filter((u) => u.id !== newId), userDoc].sort((a, b) =>
+        (a.fullName || '').localeCompare(b.fullName || '')
+      )
     );
   };
 
@@ -660,7 +542,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  // Mover usuario a la papelera (Soft delete con motivo y fecha)
+  // Mover usuario a la papelera
   const softDeleteUser = async (userId: string, reason: string = 'Eliminado por error o retiro') => {
     const userToDelete = allUsers.find((u) => u.id === userId);
     if (!userToDelete) throw new Error('Usuario no encontrado.');
@@ -688,7 +570,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       updatedAt: now,
     });
 
-    // Actualización local
     setAllUsers((prev) =>
       prev.map((u) =>
         u.id === userId
@@ -720,7 +601,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       updatedAt: now,
     });
 
-    // Actualización local
     setAllUsers((prev) =>
       prev.map((u) =>
         u.id === userId
@@ -737,7 +617,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     );
   };
 
-  // Eliminación definitiva en Firestore
+  // Eliminación definitiva en Cloud SQL
   const permanentDeleteUser = async (userId: string) => {
     const userToDelete = allUsers.find((u) => u.id === userId);
     if (!userToDelete) throw new Error('Usuario no encontrado.');
@@ -759,7 +639,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAllUsers((prev) => prev.filter((u) => u.id !== userId));
   };
 
-  // Crear nueva sucursal (ID autogenerado e inmutable)
+  // Crear nueva sucursal
   const createNewBranch = async (branchData: Omit<Branch, 'id'>): Promise<string> => {
     const slug = (branchData.name || 'sucursal')
       .toLowerCase()
@@ -769,8 +649,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       .replace(/-+/g, '-')
       .slice(0, 18);
     const branchId = `sede-${slug}-${Date.now().toString().slice(-5)}`;
-    
-    // Validación de seguridad para Firestore: el tamaño de un documento no puede exceder 1 MiB
+
     if (branchData.logoUrl && estimateDataUrlSizeBytes(branchData.logoUrl) > 350_000) {
       throw new Error(
         'El archivo del logotipo es demasiado pesado para la base de datos (límite 350 KB). Por favor carga una imagen más ligera o deja que el sistema la comprima automáticamente.'
@@ -783,7 +662,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       address: branchData.address.trim(),
       phone: branchData.phone.trim(),
       city: branchData.city?.trim() || 'Restrepo (Valle)',
-      taxRate: typeof branchData.taxRate === 'number' ? branchData.taxRate : (branchData.receiptConfig?.showTax === false ? 0 : 0.08),
+      taxRate:
+        typeof branchData.taxRate === 'number'
+          ? branchData.taxRate
+          : branchData.receiptConfig?.showTax === false
+          ? 0
+          : 0.08,
       isActive: branchData.isActive ?? true,
       status: (branchData.isActive ?? true) ? 'activa' : 'inactiva',
       logoUrl: branchData.logoUrl || '',
@@ -794,30 +678,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       createdAt: new Date().toISOString(),
     };
 
-    // Sanitizar campos undefined para Firestore
-    const cleanDoc: Record<string, any> = {};
+    const cleanDoc: Record<string, unknown> = {};
     Object.entries(newBranch).forEach(([key, val]) => {
       if (val !== undefined) cleanDoc[key] = val;
     });
 
     await setDoc(doc(db, 'branches', branchId), cleanDoc, { merge: true });
-    setBranches((prev) => [...prev, newBranch]);
+    setBranches((prev) => [...prev.filter((b) => b.id !== branchId), newBranch]);
     return branchId;
   };
 
-  // Actualizar sucursal (conserva ID único y fecha de creación histórica)
+  // Actualizar sucursal
   const updateBranchData = async (branchId: string, branchData: Partial<Branch>) => {
-    // Proteger campos inmutables
     const { id: _ignoreId, createdAt: _ignoreCreatedAt, ...allowedUpdates } = branchData;
 
-    // Validación de seguridad para Firestore: el tamaño de un documento no puede exceder 1 MiB
     if (allowedUpdates.logoUrl && estimateDataUrlSizeBytes(allowedUpdates.logoUrl) > 350_000) {
       throw new Error(
         'El archivo del logotipo es demasiado pesado para la base de datos (límite 350 KB). Por favor carga una imagen más ligera o deja que el sistema la comprima automáticamente.'
       );
     }
 
-    const payload: Record<string, any> = {
+    const payload: Record<string, unknown> = {
       ...allowedUpdates,
       updatedAt: new Date().toISOString(),
     };
@@ -826,14 +707,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       payload.status = allowedUpdates.isActive ? 'activa' : 'inactiva';
     }
 
-    // Sanitizar campos undefined
-    const cleanPayload: Record<string, any> = {};
+    const cleanPayload: Record<string, unknown> = {};
     Object.entries(payload).forEach(([key, val]) => {
       if (val !== undefined) cleanPayload[key] = val;
     });
 
     await setDoc(doc(db, 'branches', branchId), cleanPayload, { merge: true });
-
     setBranches((prev) =>
       prev.map((b) => (b.id === branchId ? { ...b, ...cleanPayload } : b))
     );
@@ -852,7 +731,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       value={{
         firebaseUser,
         currentUser,
-        isAuthenticated: !!currentUser,
+        isAuthenticated: Boolean(currentUser && hasSessionToken),
         isLoading,
         branches,
         currentBranch,

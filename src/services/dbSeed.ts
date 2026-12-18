@@ -1,14 +1,15 @@
 import {
   collection,
+  db,
   doc,
   getDocFromServer,
   getDocsFromServer,
   limit,
   query,
   setDoc,
-  serverTimestamp
-} from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase';
+  serverTimestamp,
+} from './sqlRealtimeClient';
+import { handleFirestoreError, OperationType } from './firebase';
 import { Branch, Table, RestaurantArea, PrepStation, MenuCategory, MenuItem, InventoryItem, CashShift, DEFAULT_BRANCH_PRINT_CONFIG } from '../types';
 import { shouldRunInitialDatabaseSeed } from '../utils/dataPreservationUtils';
 
@@ -396,7 +397,7 @@ export const INITIAL_MENU_ITEMS: MenuItem[] = [
 export async function checkAndSeedInitialData() {
   try {
     try {
-      if (typeof window !== 'undefined' && localStorage.getItem('colmena_db_initialized_v1') === 'true') {
+      if (typeof window !== 'undefined' && localStorage.getItem('colmena_pg_db_initialized_v1') === 'true') {
         return;
       }
     } catch {
@@ -404,26 +405,22 @@ export async function checkAndSeedInitialData() {
     }
 
     // PROTECCIÓN PERMANENTE DE DATOS REALES:
-    // Verificar en el SERVIDOR si la base de datos ya fue inicializada o ya contiene datos reales.
-    // Si el servidor no responde, si existe system_settings/db_initialized, o si ya existe al menos
-    // un registro en branches, users, products u orders, NO sembrar ni tocar ningún documento.
-    const markerRef = doc(db, 'system_settings', 'db_initialized');
+    // Verificar en Cloud SQL si la base de datos ya fue inicializada o ya contiene datos reales.
+    const markerRef = doc(db, 'system_settings', 'pg_initialized');
     let markerSnap;
     let branchesProbe;
-    let usersProbe;
     let productsProbe;
     let ordersProbe;
 
     try {
-      [markerSnap, branchesProbe, usersProbe, productsProbe, ordersProbe] = await Promise.all([
+      [markerSnap, branchesProbe, productsProbe, ordersProbe] = await Promise.all([
         getDocFromServer(markerRef),
         getDocsFromServer(query(collection(db, 'branches'), limit(1))),
-        getDocsFromServer(query(collection(db, 'users'), limit(1))),
         getDocsFromServer(query(collection(db, 'products'), limit(1))),
         getDocsFromServer(query(collection(db, 'orders'), limit(1))),
       ]);
     } catch {
-      console.warn('Skipping initial data seed: Firestore server unreachable.');
+      console.warn('Skipping initial data seed: Cloud SQL server unreachable.');
       return;
     }
 
@@ -432,14 +429,13 @@ export async function checkAndSeedInitialData() {
       markerExists: markerSnap.exists(),
       existingCoreCounts: {
         branches: branchesProbe.size,
-        users: usersProbe.size,
+        users: 0,
         products: productsProbe.size,
         orders: ordersProbe.size,
       },
     });
 
     if (!allowSeed) {
-      // Marcar definitivamente la base de datos como inicializada para proteger todos los datos reales
       if (!markerSnap.exists()) {
         await setDoc(
           markerRef,
@@ -453,7 +449,7 @@ export async function checkAndSeedInitialData() {
       }
       try {
         if (typeof window !== 'undefined') {
-          localStorage.setItem('colmena_db_initialized_v1', 'true');
+          localStorage.setItem('colmena_pg_db_initialized_v1', 'true');
         }
       } catch {
         // ignore storage errors
@@ -969,6 +965,11 @@ export async function checkAndSeedInitialData() {
       },
       { merge: true }
     );
+    try {
+      if (typeof window !== 'undefined') {
+        localStorage.setItem('colmena_pg_db_initialized_v1', 'true');
+      }
+    } catch {}
   } catch (error) {
     console.error('Error seeding data:', error);
     handleFirestoreError(error, OperationType.WRITE, 'seed_data');

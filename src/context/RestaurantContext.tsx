@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useState, useTransition, useMemo, useRef, useCallback } from 'react';
 import {
   collection,
+  db,
   doc,
   onSnapshot,
   query,
@@ -14,8 +15,9 @@ import {
   limit,
   deleteDoc,
   writeBatch,
-} from 'firebase/firestore';
-import { db, initializeAuthAndConnection, handleFirestoreError, OperationType, sanitizeFirestoreData } from '../services/firebase';
+  subscribeToCollectionBroadcast,
+} from '../services/sqlRealtimeClient';
+import { initializeAuthAndConnection, handleFirestoreError, OperationType, sanitizeFirestoreData } from '../services/firebase';
 import { useAuth } from './AuthContext';
 import { checkAndSeedInitialData, INITIAL_BRANCHES, INITIAL_MENU_ITEMS, INITIAL_CATEGORIES } from '../services/dbSeed';
 import type { AppView } from '../components/layout/AppLayout';
@@ -707,10 +709,11 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     }
   }, [currentUser]);
 
-  // Inicialización y Seed (no bloqueante para carga inmediata)
+  // Inicialización y Seed (solo tras iniciar sesión, una sola vez si PostgreSQL está vacío)
   useEffect(() => {
     let isMounted = true;
     setIsLoading(false);
+    if (!isAuthenticated || !currentUser) return;
     async function init() {
       try {
         await initializeAuthAndConnection();
@@ -725,7 +728,7 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     return () => {
       isMounted = false;
     };
-  }, []);
+  }, [isAuthenticated, currentUser?.id]);
 
   const currentBranch = branches.find((b) => b.id === currentBranchId) || branches[0] || null;
 
@@ -1291,8 +1294,49 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       (error) => console.warn('Aviso listener cashShifts:', error)
     );
 
-    // Carga única inicial (getDocs, sin listener permanente) de dominios livianos de referencia
+    // Carga inicial de dominios de referencia en Cloud SQL
     void refreshDataDomains(STARTUP_REFERENCE_DOMAINS, { force: true });
+
+    // Sincronización en tiempo real vía WebSocket para TODOS los dominios cargados (sin límites diarios)
+    const COLLECTION_TO_DOMAIN: Record<string, DataDomain> = {
+      menuCategories: 'catalogConfig',
+      menuItems: 'catalogConfig',
+      categories: 'catalogConfig',
+      payment_methods: 'paymentMethods',
+      areas: 'salonConfig',
+      prepStations: 'salonConfig',
+      inventoryItems: 'inventoryItems',
+      separados: 'separados',
+      cartera: 'cartera',
+      customers: 'customers',
+      orders: 'ordersHistory',
+      comandas: 'comandasHistory',
+      payments: 'payments',
+      cashMovements: 'cashMovements',
+      cashClosures: 'cashClosures',
+      expenses: 'expenses',
+      other_incomes: 'otherIncomes',
+      abonos: 'abonos',
+      inventoryMovements: 'inventoryMovements',
+      productionLogs: 'productionLogs',
+      auditLogs: 'auditLogs',
+      suppliers: 'suppliers',
+      purchases: 'purchases',
+      supplierAdvances: 'supplierAdvances',
+      purchasePayments: 'purchasePayments',
+      supplierAdvanceReintegros: 'supplierAdvanceReintegros',
+      loyaltyTransactions: 'loyaltyTransactions',
+    };
+
+    const unsubBroadcasts = subscribeToCollectionBroadcast(
+      Object.keys(COLLECTION_TO_DOMAIN),
+      (colName) => {
+        const domain = COLLECTION_TO_DOMAIN[colName];
+        if (domain) {
+          void refreshLoadedDomains([domain]);
+        }
+      }
+    );
 
     return () => {
       unsubTables();
@@ -1302,8 +1346,9 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         fallbackComandasUnsub();
       }
       unsubShift();
+      unsubBroadcasts();
     };
-  }, [isAuthenticated, currentUser, currentBranchId, refreshDataDomains]);
+  }, [isAuthenticated, currentUser, currentBranchId, refreshDataDomains, refreshLoadedDomains]);
 
   // Contexto de visibilidad de pedidos por rol:
   // - Administrador: ve todos los pedidos activos e históricos
