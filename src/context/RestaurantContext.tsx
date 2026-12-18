@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useTransition, useMemo } from 'react';
+import React, { createContext, useContext, useEffect, useState, useTransition, useMemo, useRef, useCallback } from 'react';
 import {
   collection,
   doc,
@@ -8,6 +8,7 @@ import {
   setDoc,
   updateDoc,
   addDoc,
+  getDoc,
   getDocs,
   orderBy,
   limit,
@@ -17,6 +18,17 @@ import {
 import { db, initializeAuthAndConnection, handleFirestoreError, OperationType, sanitizeFirestoreData } from '../services/firebase';
 import { useAuth } from './AuthContext';
 import { checkAndSeedInitialData, INITIAL_BRANCHES, INITIAL_MENU_ITEMS, INITIAL_CATEGORIES } from '../services/dbSeed';
+import type { AppView } from '../components/layout/AppLayout';
+import {
+  ACTIVE_COMANDA_STATUSES,
+  STARTUP_REFERENCE_DOMAINS,
+  DataDomain,
+  getRequiredDomainsForView,
+  selectDomainsToFetch,
+  mergeRealtimeAndHistoricalOrders,
+  mergeRealtimeAndHistoricalComandas,
+  computeNextOrderNumber,
+} from '../utils/firestoreSyncPolicy';
 import {
   DEFAULT_DAILY_MENU_PRODUCT,
   INITIAL_PRODUCTS,
@@ -553,6 +565,11 @@ interface RestaurantContextType {
   voidOtherIncome: (id: string, reason: string) => Promise<void>;
   voidPayment: (paymentId: string, reason: string) => Promise<void>;
 
+  // Carga bajo demanda por vista (solo lo operativo permanece en tiempo real)
+  ensureViewDataLoaded: (view: AppView, options?: { force?: boolean }) => Promise<void>;
+  refreshDataDomains: (domains: readonly DataDomain[], options?: { force?: boolean }) => Promise<void>;
+  isSyncingViewData: boolean;
+
   clearAllTransactionalRecords: () => Promise<void>;
 }
 
@@ -605,13 +622,17 @@ export const DEFAULT_PAYMENT_METHODS: Omit<PaymentMethodItem, 'id' | 'createdAt'
 const RestaurantContext = createContext<RestaurantContextType | null>(null);
 
 export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { currentUser } = useAuth();
-  const [branches, setBranches] = useState<Branch[]>(INITIAL_BRANCHES);
+  const { currentUser, isAuthenticated, branches: authBranches } = useAuth();
+  const branches = useMemo(
+    () => (authBranches.length > 0 ? authBranches : INITIAL_BRANCHES),
+    [authBranches]
+  );
   const [currentBranchId, setCurrentBranchId] = useState<string>('sede-buga');
   const [userRole, setUserRole] = useState<UserRole>(() => currentUser?.role || 'administrador');
   const [staffName, setStaffName] = useState<string>(() => currentUser?.fullName?.trim() || 'Usuario');
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [actionLoading, setActionLoading] = useState<boolean>(false);
+  const [isSyncingViewData, setIsSyncingViewData] = useState<boolean>(false);
 
   // Medios de Pago
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethodItem[]>([]);
@@ -620,14 +641,16 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   // Configuración de visibilidad para Venta Rápida (Mostrador)
   const [quickSaleConfig, setQuickSaleConfig] = useState<QuickSaleVisibilityConfig>(DEFAULT_QUICK_SALE_CONFIG);
 
-  // Colecciones reactivas
+  // Colecciones operativas en tiempo real + históricos bajo demanda
   const [tables, setTables] = useState<Table[]>([]);
   const [areas, setAreas] = useState<RestaurantArea[]>([]);
   const [prepStations, setPrepStations] = useState<PrepStation[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
-  const [orders, setOrders] = useState<Order[]>([]);
+  const [realtimeActiveOrders, setRealtimeActiveOrders] = useState<Order[]>([]);
+  const [historicalOrders, setHistoricalOrders] = useState<Order[]>([]);
   const [payments, setPayments] = useState<Payment[]>([]);
-  const [comandas, setComandas] = useState<Comanda[]>([]);
+  const [realtimeActiveComandas, setRealtimeActiveComandas] = useState<Comanda[]>([]);
+  const [historicalComandas, setHistoricalComandas] = useState<Comanda[]>([]);
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [inventoryMovements, setInventoryMovements] = useState<InventoryMovement[]>([]);
   const [productionLogs, setProductionLogs] = useState<ProductionLog[]>([]);
@@ -654,6 +677,23 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   // Módulo 12: Clientes y Fidelización
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [loyaltyTransactions, setLoyaltyTransactions] = useState<LoyaltyTransaction[]>([]);
+
+  // Registro de última carga por dominio bajo demanda y consecutivo de pedidos
+  const lastLoadedAtRef = useRef<Partial<Record<DataDomain, number>>>({});
+  const inFlightDomainsRef = useRef<Set<DataDomain>>(new Set());
+  const lastOrderNumberRef = useRef<number | null>(null);
+  const startupDomainSet = useMemo(() => new Set<DataDomain>(STARTUP_REFERENCE_DOMAINS), []);
+
+  // Fusión limpia: pedidos/comandas activos en tiempo real SIEMPRE prevalecen sobre el historial bajo demanda
+  const orders = useMemo(
+    () => mergeRealtimeAndHistoricalOrders(realtimeActiveOrders, historicalOrders),
+    [realtimeActiveOrders, historicalOrders]
+  );
+
+  const comandas = useMemo(
+    () => mergeRealtimeAndHistoricalComandas(realtimeActiveComandas, historicalComandas),
+    [realtimeActiveComandas, historicalComandas]
+  );
 
   // Sincronizar rol y nombre real del usuario autenticado (evitar usar cargos genéricos)
   useEffect(() => {
@@ -689,125 +729,421 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
   const currentBranch = branches.find((b) => b.id === currentBranchId) || branches[0] || null;
 
-  // Listeners Firestore en tiempo real para Sucursales, Menú, Categorías y Productos (Módulo 03)
+  // Cargador individual bajo demanda (getDocs) para dominios NO operativos
+  const loadSingleDomain = useCallback(async (domain: DataDomain, branchId: string) => {
+    switch (domain) {
+      case 'catalogConfig': {
+        const [menuCatSnap, menuItemsSnap, catSnap] = await Promise.all([
+          getDocs(collection(db, 'menuCategories')),
+          getDocs(collection(db, 'menuItems')),
+          getDocs(collection(db, 'categories')),
+        ]);
+        const menuCatList: MenuCategory[] = [];
+        menuCatSnap.forEach((d) => menuCatList.push({ ...d.data(), id: d.id } as MenuCategory));
+        setCategories(menuCatList.sort((a, b) => a.order - b.order));
+
+        const menuItemList: MenuItem[] = [];
+        menuItemsSnap.forEach((d) => menuItemList.push({ ...d.data(), id: d.id } as MenuItem));
+        setMenuItems(menuItemList);
+
+        if (!(catSnap.empty && catSnap.metadata.fromCache)) {
+          const catList: Category[] = [];
+          catSnap.forEach((d) => {
+            const item = { ...d.data(), id: d.id } as Category & { isDeleted?: boolean };
+            if (!item.isDeleted) {
+              catList.push(item as Category);
+            }
+          });
+          setCatalogCategories(catList.sort((a, b) => (a.order || 0) - (b.order || 0)));
+        }
+        break;
+      }
+
+      case 'paymentMethods': {
+        const snap = await getDocs(query(collection(db, 'payment_methods')));
+        if (!(snap.empty && snap.metadata.fromCache)) {
+          const rawList: PaymentMethodItem[] = [];
+          snap.forEach((d) => rawList.push({ ...d.data(), id: d.id } as PaymentMethodItem));
+          const dedupedMap = new Map<string, PaymentMethodItem>();
+          for (const item of rawList) {
+            const key = (item.name || '').trim().toLowerCase().replace(/\s+/g, '_');
+            const existing = dedupedMap.get(key);
+            if (!existing) {
+              dedupedMap.set(key, item);
+            } else if (!existing.isActive && item.isActive) {
+              dedupedMap.set(key, item);
+            } else if (
+              existing.isActive === item.isActive &&
+              (item.createdAt || '') < (existing.createdAt || '')
+            ) {
+              dedupedMap.set(key, item);
+            }
+          }
+          const uniqueList = Array.from(dedupedMap.values());
+          setPaymentMethods(uniqueList.sort((a, b) => a.name.localeCompare(b.name)));
+        }
+        break;
+      }
+
+      case 'salonConfig': {
+        const [areasSnap, prepSnap] = await Promise.all([
+          getDocs(query(collection(db, 'areas'), where('branchId', '==', branchId))),
+          getDocs(query(collection(db, 'prepStations'), where('branchId', '==', branchId))),
+        ]);
+        const areasList: RestaurantArea[] = [];
+        areasSnap.forEach((d) => areasList.push({ ...d.data(), id: d.id } as RestaurantArea));
+        setAreas(areasList.sort((a, b) => (a.order || 0) - (b.order || 0)));
+
+        const prepList: PrepStation[] = [];
+        prepSnap.forEach((d) => prepList.push({ ...d.data(), id: d.id } as PrepStation));
+        setPrepStations(prepList.sort((a, b) => (a.order || 0) - (b.order || 0)));
+        break;
+      }
+
+      case 'inventoryItems': {
+        const snap = await getDocs(query(collection(db, 'inventoryItems'), where('branchId', '==', branchId)));
+        const list: InventoryItem[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as InventoryItem));
+        setInventory(list.sort((a, b) => a.name.localeCompare(b.name)));
+        break;
+      }
+
+      case 'separados': {
+        const snap = await getDocs(query(collection(db, 'separados'), where('branchId', '==', branchId)));
+        const list: Separado[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Separado));
+        setSeparados(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
+        break;
+      }
+
+      case 'cartera': {
+        const snap = await getDocs(query(collection(db, 'cartera'), where('branchId', '==', branchId)));
+        const list: CarteraRecord[] = [];
+        snap.forEach((d) => {
+          const data = d.data() as CarteraRecord & { isDeleted?: boolean };
+          if (!data.isDeleted) {
+            list.push({ ...data, id: d.id });
+          }
+        });
+        setCartera(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
+        break;
+      }
+
+      case 'customers': {
+        const snap = await getDocs(query(collection(db, 'customers')));
+        const list: Customer[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Customer));
+        setCustomers(list.sort((a, b) => a.name.localeCompare(b.name)));
+        break;
+      }
+
+      case 'ordersHistory': {
+        const snap = await getDocs(query(collection(db, 'orders'), where('branchId', '==', branchId)));
+        const list: Order[] = [];
+        let maxNum = lastOrderNumberRef.current || 0;
+        snap.forEach((d) => {
+          const ord = { ...d.data(), id: d.id } as Order;
+          list.push(ord);
+          if (typeof ord.orderNumber === 'number' && ord.orderNumber > maxNum) {
+            maxNum = ord.orderNumber;
+          }
+        });
+        if (maxNum > (lastOrderNumberRef.current || 0)) {
+          lastOrderNumberRef.current = maxNum;
+        }
+        setHistoricalOrders(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
+        break;
+      }
+
+      case 'comandasHistory': {
+        const snap = await getDocs(query(collection(db, 'comandas'), where('branchId', '==', branchId)));
+        const list: Comanda[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Comanda));
+        setHistoricalComandas(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
+        break;
+      }
+
+      case 'payments': {
+        const snap = await getDocs(query(collection(db, 'payments'), where('branchId', '==', branchId)));
+        const list: Payment[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Payment));
+        setPayments(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
+        break;
+      }
+
+      case 'cashMovements': {
+        const snap = await getDocs(query(collection(db, 'cashMovements'), where('branchId', '==', branchId)));
+        const list: CashMovement[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as CashMovement));
+        setCashMovements(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
+        break;
+      }
+
+      case 'cashClosures': {
+        const snap = await getDocs(query(collection(db, 'cashClosures'), where('branchId', '==', branchId)));
+        const list: CashClosure[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as CashClosure));
+        setCashClosures(sortClosuresNewestFirst(list));
+        break;
+      }
+
+      case 'expenses': {
+        const snap = await getDocs(query(collection(db, 'expenses'), where('branchId', '==', branchId)));
+        const list: Expense[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Expense));
+        setExpenses(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
+        break;
+      }
+
+      case 'otherIncomes': {
+        const snap = await getDocs(query(collection(db, 'other_incomes'), where('branchId', '==', branchId)));
+        const list: OtherIncome[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as OtherIncome));
+        setOtherIncomes(list.sort((a, b) => new Date(b.date || b.createdAt).getTime() - new Date(a.date || a.createdAt).getTime()));
+        break;
+      }
+
+      case 'abonos': {
+        const snap = await getDocs(query(collection(db, 'abonos'), where('branchId', '==', branchId)));
+        const list: Abono[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Abono));
+        setAbonos(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
+        break;
+      }
+
+      case 'inventoryMovements': {
+        const snap = await getDocs(query(collection(db, 'inventoryMovements'), where('branchId', '==', branchId)));
+        const list: InventoryMovement[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as InventoryMovement));
+        setInventoryMovements(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
+        break;
+      }
+
+      case 'productionLogs': {
+        const snap = await getDocs(query(collection(db, 'productionLogs'), where('branchId', '==', branchId)));
+        const list: ProductionLog[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as ProductionLog));
+        setProductionLogs(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
+        break;
+      }
+
+      case 'auditLogs': {
+        const snap = await getDocs(query(collection(db, 'auditLogs'), where('branchId', '==', branchId)));
+        const list: AuditLog[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as AuditLog));
+        setAuditLogs(list.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()));
+        break;
+      }
+
+      case 'suppliers': {
+        const snap = await getDocs(query(collection(db, 'suppliers')));
+        const list: Supplier[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Supplier));
+        setSuppliers(list);
+        break;
+      }
+
+      case 'purchases': {
+        const snap = await getDocs(query(collection(db, 'purchases'), where('branchId', '==', branchId)));
+        const list: Purchase[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Purchase));
+        setPurchases(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
+        break;
+      }
+
+      case 'supplierAdvances': {
+        const snap = await getDocs(query(collection(db, 'supplierAdvances'), where('branchId', '==', branchId)));
+        const list: SupplierAdvance[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as SupplierAdvance));
+        setSupplierAdvances(list);
+        break;
+      }
+
+      case 'purchasePayments': {
+        const snap = await getDocs(query(collection(db, 'purchasePayments'), where('branchId', '==', branchId)));
+        const list: PurchasePayment[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as PurchasePayment));
+        setPurchasePayments(list);
+        break;
+      }
+
+      case 'supplierAdvanceReintegros': {
+        const snap = await getDocs(query(collection(db, 'supplierAdvanceReintegros'), where('branchId', '==', branchId)));
+        const list: SupplierAdvanceReintegro[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as SupplierAdvanceReintegro));
+        setSupplierAdvanceReintegros(list);
+        break;
+      }
+
+      case 'loyaltyTransactions': {
+        const snap = await getDocs(query(collection(db, 'loyaltyTransactions'), where('branchId', '==', branchId)));
+        const list: LoyaltyTransaction[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as LoyaltyTransaction));
+        setLoyaltyTransactions(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
+        break;
+      }
+    }
+  }, []);
+
+  // Carga bajo demanda con deduplicación y TTL
+  const refreshDataDomains = useCallback(
+    async (domains: readonly DataDomain[], options?: { force?: boolean }) => {
+      if (!isAuthenticated || !currentUser || !currentBranchId || domains.length === 0) return;
+
+      const nowMs = Date.now();
+      const targetDomains = selectDomainsToFetch(domains, lastLoadedAtRef.current, nowMs, {
+        force: options?.force,
+      }).filter((d) => !inFlightDomainsRef.current.has(d));
+
+      if (targetDomains.length === 0) return;
+
+      targetDomains.forEach((d) => inFlightDomainsRef.current.add(d));
+      setIsSyncingViewData(true);
+
+      try {
+        await Promise.all(
+          targetDomains.map(async (domain) => {
+            try {
+              await loadSingleDomain(domain, currentBranchId);
+              lastLoadedAtRef.current[domain] = Date.now();
+            } catch (err) {
+              console.warn(`Aviso cargando dominio bajo demanda (${domain}):`, err);
+            } finally {
+              inFlightDomainsRef.current.delete(domain);
+            }
+          })
+        );
+      } finally {
+        if (inFlightDomainsRef.current.size === 0) {
+          setIsSyncingViewData(false);
+        }
+      }
+    },
+    [isAuthenticated, currentUser, currentBranchId, loadSingleDomain]
+  );
+
+  // Refrescar únicamente dominios ya cargados en sesión o de referencia inicial (0 lecturas innecesarias)
+  const refreshLoadedDomains = useCallback(
+    async (domains: readonly DataDomain[]) => {
+      const relevant = domains.filter(
+        (d) => startupDomainSet.has(d) || Boolean(lastLoadedAtRef.current[d])
+      );
+      if (relevant.length === 0) return;
+      await refreshDataDomains(relevant, { force: true });
+    },
+    [refreshDataDomains, startupDomainSet]
+  );
+
+  // Cargar bajo demanda los dominios necesarios para la vista activa
+  const ensureViewDataLoaded = useCallback(
+    async (view: AppView, options?: { force?: boolean }) => {
+      const domains = getRequiredDomainsForView(view);
+      if (domains.length === 0) return;
+      await refreshDataDomains(domains, options);
+    },
+    [refreshDataDomains]
+  );
+
+  // Consecutivo monotónico de pedidos sin depender de mantener todo el histórico de pedidos en tiempo real
+  const allocateNextOrderNumber = useCallback(
+    async (branchId: string): Promise<number> => {
+      const counterRef = doc(db, 'system_settings', `counters_${branchId}`);
+      let persistedLast: number | null = lastOrderNumberRef.current;
+
+      try {
+        const counterSnap = await getDoc(counterRef);
+        if (counterSnap.exists()) {
+          const data = counterSnap.data() as { lastOrderNumber?: number };
+          if (typeof data?.lastOrderNumber === 'number') {
+            persistedLast = Math.max(persistedLast || 0, data.lastOrderNumber);
+          }
+        } else {
+          // Primera vez tras optimización: descubrir el consecutivo más alto real en la sucursal una sola vez
+          const histSnap = await getDocs(query(collection(db, 'orders'), where('branchId', '==', branchId)));
+          let maxHist = persistedLast || 0;
+          histSnap.forEach((d) => {
+            const num = (d.data() as { orderNumber?: number })?.orderNumber;
+            if (typeof num === 'number' && num > maxHist) {
+              maxHist = num;
+            }
+          });
+          if (maxHist > 0) {
+            persistedLast = maxHist;
+          }
+        }
+      } catch (err) {
+        console.warn('No se pudo leer contador persistido de pedidos; usando máximo local:', err);
+      }
+
+      const nextNumber = computeNextOrderNumber(orders, persistedLast);
+      lastOrderNumberRef.current = nextNumber;
+
+      try {
+        await setDoc(
+          counterRef,
+          {
+            branchId,
+            lastOrderNumber: nextNumber,
+            updatedAt: new Date().toISOString(),
+          },
+          { merge: true }
+        );
+      } catch (err) {
+        console.warn('No se pudo persistir contador de pedidos:', err);
+      }
+
+      return nextNumber;
+    },
+    [orders]
+  );
+
+  // ============================================================================
+  // TIER 1A — LISTENERS OPERATIVOS GLOBALES EN TIEMPO REAL (solo tras iniciar sesión)
+  // Únicamente catálogo vivo (Productos, Modificadores/Menú del Día, Venta Rápida)
+  // ============================================================================
   useEffect(() => {
-    const unsubBranches = onSnapshot(collection(db, 'branches'), (snap) => {
-      const list: Branch[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Branch));
-      if (list.length > 0) setBranches(list);
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'branches'));
+    if (!isAuthenticated || !currentUser) return;
 
-    const unsubCategories = onSnapshot(collection(db, 'menuCategories'), (snap) => {
-      const list: MenuCategory[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as MenuCategory));
-      setCategories(list.sort((a, b) => a.order - b.order));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'menuCategories'));
-
-    const unsubMenuItems = onSnapshot(collection(db, 'menuItems'), (snap) => {
-      const list: MenuItem[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as MenuItem));
-      setMenuItems(list);
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'menuItems'));
-
-    // Módulo 03: Categorías (100% solo lectura — NUNCA sobrescribir categorías desde onSnapshot)
-    const unsubCatalogCategories = onSnapshot(collection(db, 'categories'), (snap) => {
-      if (snap.empty && snap.metadata.fromCache) {
-        return;
-      }
-      const list: Category[] = [];
-      snap.forEach((d) => {
-        const item = { ...d.data(), id: d.id } as Category & { isDeleted?: boolean };
-        if (!item.isDeleted) {
-          list.push(item as Category);
+    // Módulo 03: Modificadores y Menú del Día en tiempo real
+    const unsubModGroups = onSnapshot(
+      collection(db, 'modifierGroups'),
+      (snap) => {
+        const list: ModifierGroup[] = [];
+        snap.forEach((d) => {
+          const item = { ...d.data(), id: d.id } as ModifierGroup;
+          if (item.isActive !== false) {
+            list.push(item);
+          }
+        });
+        if (!snap.empty || snap.metadata.hasPendingWrites) {
+          setModifierGroups(list);
+        } else if (list.length > 0) {
+          setModifierGroups(list);
         }
-      });
-      setCatalogCategories(list.sort((a, b) => (a.order || 0) - (b.order || 0)));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'categories'));
+      },
+      (error) => console.warn('Aviso listener modifierGroups:', error)
+    );
 
-    // Módulo 03: Modificadores
-    const unsubModGroups = onSnapshot(collection(db, 'modifierGroups'), (snap) => {
-      const list: ModifierGroup[] = [];
-      snap.forEach((d) => {
-        const item = { ...d.data(), id: d.id } as ModifierGroup;
-        if (item.isActive !== false) {
-          list.push(item);
-        }
-      });
-      if (!snap.empty || snap.metadata.hasPendingWrites) {
-        setModifierGroups(list);
-      } else if (list.length > 0) {
-        setModifierGroups(list);
-      }
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'modifierGroups'));
-
-    // Módulo 03: Productos (solo lectura reactiva — NUNCA sobrescribir Menú del Día desde onSnapshot)
-    const unsubProducts = onSnapshot(collection(db, 'products'), (snap) => {
-      // Ignorar snapshots vacíos provenientes únicamente de caché local inicial
-      if (snap.empty && snap.metadata.fromCache) {
-        return;
-      }
-      const list: Product[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Product));
-      const dailyIdx = list.findIndex((p) => p.id === 'prod-almuerzo-del-dia' || p.isDailyMenu);
-      if (dailyIdx > 0) {
-        // Ubicar como primer producto arriba a la mano izquierda sin mutar Firestore
-        const [daily] = list.splice(dailyIdx, 1);
-        list.unshift(daily);
-      }
-      setProducts(list);
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'products'));
-
-    // Módulo 11: Proveedores
-    const suppliersQ = query(collection(db, 'suppliers'));
-    const unsubSuppliers = onSnapshot(suppliersQ, (snap) => {
-      const list: Supplier[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Supplier));
-      setSuppliers(list);
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'suppliers'));
-
-    // Módulo 12: Clientes
-    const customersQ = query(collection(db, 'customers'));
-    const unsubCustomers = onSnapshot(customersQ, (snap) => {
-      const list: Customer[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Customer));
-      setCustomers(list.sort((a, b) => a.name.localeCompare(b.name)));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'customers'));
-
-    // Configuración: Medios de Pago (100% solo lectura — NUNCA sobrescribir medios de pago desde onSnapshot)
-    const paymentMethodsQ = query(collection(db, 'payment_methods'));
-    const unsubPaymentMethods = onSnapshot(
-      paymentMethodsQ,
+    // Módulo 03: Productos y disponibilidad en vivo (solo lectura reactiva)
+    const unsubProducts = onSnapshot(
+      collection(db, 'products'),
       (snap) => {
         if (snap.empty && snap.metadata.fromCache) {
           return;
         }
-        const rawList: PaymentMethodItem[] = [];
-        snap.forEach((d) => rawList.push({ ...d.data(), id: d.id } as PaymentMethodItem));
-
-        // Deduplicar medios de pago con el mismo nombre normalizado sin modificar Firestore
-        const dedupedMap = new Map<string, PaymentMethodItem>();
-        for (const item of rawList) {
-          const key = (item.name || '').trim().toLowerCase().replace(/\s+/g, '_');
-          const existing = dedupedMap.get(key);
-          if (!existing) {
-            dedupedMap.set(key, item);
-          } else if (!existing.isActive && item.isActive) {
-            dedupedMap.set(key, item);
-          } else if (
-            existing.isActive === item.isActive &&
-            (item.createdAt || '') < (existing.createdAt || '')
-          ) {
-            dedupedMap.set(key, item);
-          }
+        const list: Product[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Product));
+        const dailyIdx = list.findIndex((p) => p.id === 'prod-almuerzo-del-dia' || p.isDailyMenu);
+        if (dailyIdx > 0) {
+          const [daily] = list.splice(dailyIdx, 1);
+          list.unshift(daily);
         }
-
-        const uniqueList = Array.from(dedupedMap.values());
-        setPaymentMethods(uniqueList.sort((a, b) => a.name.localeCompare(b.name)));
+        setProducts(list);
       },
-      (error) => handleFirestoreError(error, OperationType.GET, 'payment_methods')
+      (error) => console.warn('Aviso listener products:', error)
     );
 
-    // Configuración de visibilidad de Venta Rápida (solo lectura reactiva; no escribe si no existe)
+    // Configuración de visibilidad de Venta Rápida (1 documento)
     const unsubQuickSaleConfig = onSnapshot(
       doc(db, 'system_settings', 'quick_sale_config'),
       (snap) => {
@@ -823,242 +1159,151 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     );
 
     return () => {
-      unsubBranches();
-      unsubCategories();
-      unsubMenuItems();
-      unsubCatalogCategories();
       unsubModGroups();
       unsubProducts();
-      unsubSuppliers();
-      unsubCustomers();
-      unsubPaymentMethods();
       unsubQuickSaleConfig();
     };
-  }, []);
+  }, [isAuthenticated, currentUser]);
 
-  // Listeners dependientes de la Sucursal Activa
+  // ============================================================================
+  // TIER 1B — LISTENERS OPERATIVOS POR SUCURSAL EN TIEMPO REAL (solo operación viva)
+  // Mesas + Pedidos ABIERTOS + Comandas ACTIVAS + Turno de Caja ABIERTO
+  // ============================================================================
   useEffect(() => {
-    if (!currentBranchId) return;
+    // Reiniciar caché por sucursal / cierre de sesión
+    lastLoadedAtRef.current = {};
+    inFlightDomainsRef.current.clear();
+    lastOrderNumberRef.current = null;
+    setHistoricalOrders([]);
+    setHistoricalComandas([]);
 
-    // Mesas
+    if (!isAuthenticated || !currentUser || !currentBranchId) {
+      setRealtimeActiveOrders([]);
+      setRealtimeActiveComandas([]);
+      setTables([]);
+      setActiveShift(null);
+      return;
+    }
+
+    // 1. Mesas de la sucursal (estado operativo en vivo)
     const tablesQ = query(collection(db, 'tables'), where('branchId', '==', currentBranchId));
-    const unsubTables = onSnapshot(tablesQ, (snap) => {
-      const list: Table[] = [];
-      snap.forEach((d) => {
-        const item = { ...d.data(), id: d.id } as Table & { isDeleted?: boolean };
-        if (!item.isDeleted) {
-          list.push(item as Table);
+    const unsubTables = onSnapshot(
+      tablesQ,
+      (snap) => {
+        const list: Table[] = [];
+        snap.forEach((d) => {
+          const item = { ...d.data(), id: d.id } as Table & { isDeleted?: boolean };
+          if (!item.isDeleted) {
+            list.push(item as Table);
+          }
+        });
+        setTables(list.sort((a, b) => a.number - b.number));
+      },
+      (error) => console.warn('Aviso listener tables:', error)
+    );
+
+    // 2. Pedidos ÚNICAMENTE ABIERTOS (el historial cerrado/anulado carga bajo demanda)
+    const activeOrdersQ = query(
+      collection(db, 'orders'),
+      where('branchId', '==', currentBranchId),
+      where('status', '==', 'abierto')
+    );
+    const unsubActiveOrders = onSnapshot(
+      activeOrdersQ,
+      (snap) => {
+        const list: Order[] = [];
+        let maxNum = lastOrderNumberRef.current || 0;
+        snap.forEach((d) => {
+          const ord = { ...d.data(), id: d.id } as Order;
+          list.push(ord);
+          if (typeof ord.orderNumber === 'number' && ord.orderNumber > maxNum) {
+            maxNum = ord.orderNumber;
+          }
+        });
+        if (maxNum > (lastOrderNumberRef.current || 0)) {
+          lastOrderNumberRef.current = maxNum;
         }
-      });
-      setTables(list.sort((a, b) => a.number - b.number));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'tables'));
+        setRealtimeActiveOrders(
+          list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+        );
+      },
+      (error) => console.warn('Aviso listener orders activos:', error)
+    );
 
-    // Pedidos
-    const ordersQ = query(collection(db, 'orders'), where('branchId', '==', currentBranchId));
-    const unsubOrders = onSnapshot(ordersQ, (snap) => {
-      const list: Order[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Order));
-      // Más recientes primero
-      setOrders(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'orders'));
+    // 3. Comandas ÚNICAMENTE ACTIVAS para Cocina KDS (nueva, en_preparacion, lista)
+    let fallbackComandasUnsub: (() => void) | null = null;
+    const activeComandasQ = query(
+      collection(db, 'comandas'),
+      where('branchId', '==', currentBranchId),
+      where('status', 'in', [...ACTIVE_COMANDA_STATUSES])
+    );
+    const unsubActiveComandas = onSnapshot(
+      activeComandasQ,
+      (snap) => {
+        const list: Comanda[] = [];
+        snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Comanda));
+        setRealtimeActiveComandas(
+          list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+        );
+      },
+      (error: any) => {
+        if (error?.code === 'failed-precondition') {
+          console.warn('Filtro compuesto de comandas requiere índice; usando suscripción filtrada en memoria.');
+          const simpleQ = query(collection(db, 'comandas'), where('branchId', '==', currentBranchId));
+          fallbackComandasUnsub = onSnapshot(
+            simpleQ,
+            (snap) => {
+              const list: Comanda[] = [];
+              snap.forEach((d) => {
+                const c = { ...d.data(), id: d.id } as Comanda;
+                if (c.status !== 'servida' && c.status !== 'cancelada') {
+                  list.push(c);
+                }
+              });
+              setRealtimeActiveComandas(
+                list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+              );
+            },
+            (fallbackErr) => console.warn('Aviso listener comandas fallback:', fallbackErr)
+          );
+          return;
+        }
+        console.warn('Aviso listener comandas activas:', error);
+      }
+    );
 
-    // Comandas
-    const comandasQ = query(collection(db, 'comandas'), where('branchId', '==', currentBranchId));
-    const unsubComandas = onSnapshot(comandasQ, (snap) => {
-      const list: Comanda[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Comanda));
-      setComandas(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'comandas'));
-
-    // Pagos
-    const paymentsQ = query(collection(db, 'payments'), where('branchId', '==', currentBranchId));
-    const unsubPayments = onSnapshot(paymentsQ, (snap) => {
-      const list: Payment[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Payment));
-      setPayments(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'payments'));
-
-    // Inventario
-    const invQ = query(collection(db, 'inventoryItems'), where('branchId', '==', currentBranchId));
-    const unsubInventory = onSnapshot(invQ, (snap) => {
-      const list: InventoryItem[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as InventoryItem));
-      setInventory(list.sort((a, b) => a.name.localeCompare(b.name)));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'inventoryItems'));
-
-    // Movimientos de inventario (Kardex)
-    const movQ = query(collection(db, 'inventoryMovements'), where('branchId', '==', currentBranchId));
-    const unsubMov = onSnapshot(movQ, (snap) => {
-      const list: InventoryMovement[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as InventoryMovement));
-      setInventoryMovements(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'inventoryMovements'));
-
-    // Historial de Producciones (ProductionLogs)
-    const prodLogsQ = query(collection(db, 'productionLogs'), where('branchId', '==', currentBranchId));
-    const unsubProdLogs = onSnapshot(prodLogsQ, (snap) => {
-      const list: ProductionLog[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as ProductionLog));
-      setProductionLogs(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'productionLogs'));
-
-    // Turno de caja abierto
+    // 4. Turno de caja abierto (0 o 1 documento)
     const shiftQ = query(
       collection(db, 'cashShifts'),
       where('branchId', '==', currentBranchId),
       where('status', '==', 'abierto')
     );
-    const unsubShift = onSnapshot(shiftQ, (snap) => {
-      if (!snap.empty) {
-        const doc0 = snap.docs[0];
-        setActiveShift({ ...doc0.data(), id: doc0.id } as CashShift);
-      } else {
-        setActiveShift(null);
-      }
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'cashShifts'));
-
-    // Movimientos de caja
-    const cashMovQ = query(collection(db, 'cashMovements'), where('branchId', '==', currentBranchId));
-    const unsubCashMov = onSnapshot(cashMovQ, (snap) => {
-      const list: CashMovement[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as CashMovement));
-      setCashMovements(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'cashMovements'));
-
-    // Cierres de caja / Cuadres históricos
-    const cashClosuresQ = query(collection(db, 'cashClosures'), where('branchId', '==', currentBranchId));
-    const unsubCashClosures = onSnapshot(cashClosuresQ, (snap) => {
-      const list: CashClosure[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as CashClosure));
-      setCashClosures(sortClosuresNewestFirst(list));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'cashClosures'));
-
-    // Salones y Áreas (Módulo 02)
-    const areasQ = query(collection(db, 'areas'), where('branchId', '==', currentBranchId));
-    const unsubAreas = onSnapshot(areasQ, (snap) => {
-      const list: RestaurantArea[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as RestaurantArea));
-      setAreas(list.sort((a, b) => (a.order || 0) - (b.order || 0)));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'areas'));
-
-    // Estaciones Operativas (Módulo 02)
-    const prepStationsQ = query(collection(db, 'prepStations'), where('branchId', '==', currentBranchId));
-    const unsubPrepStations = onSnapshot(prepStationsQ, (snap) => {
-      const list: PrepStation[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as PrepStation));
-      setPrepStations(list.sort((a, b) => (a.order || 0) - (b.order || 0)));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'prepStations'));
-
-    // Historial de Auditoría (Módulo 02)
-    const auditLogsQ = query(collection(db, 'auditLogs'), where('branchId', '==', currentBranchId));
-    const unsubAuditLogs = onSnapshot(auditLogsQ, (snap) => {
-      const list: AuditLog[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as AuditLog));
-      setAuditLogs(list.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'auditLogs'));
-
-    // Módulo 11: Compras, Anticipos y Abonos
-    const purchasesQ = query(collection(db, 'purchases'), where('branchId', '==', currentBranchId));
-    const unsubPurchases = onSnapshot(purchasesQ, (snap) => {
-      const list: Purchase[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Purchase));
-      setPurchases(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'purchases'));
-
-    const advancesQ = query(collection(db, 'supplierAdvances'), where('branchId', '==', currentBranchId));
-    const unsubAdvances = onSnapshot(advancesQ, (snap) => {
-      const list: SupplierAdvance[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as SupplierAdvance));
-      setSupplierAdvances(list);
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'supplierAdvances'));
-
-    const payQ = query(collection(db, 'purchasePayments'), where('branchId', '==', currentBranchId));
-    const unsubPay = onSnapshot(payQ, (snap) => {
-      const list: PurchasePayment[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as PurchasePayment));
-      setPurchasePayments(list);
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'purchasePayments'));
-
-    const reintegrosQ = query(collection(db, 'supplierAdvanceReintegros'), where('branchId', '==', currentBranchId));
-    const unsubReintegros = onSnapshot(reintegrosQ, (snap) => {
-      const list: SupplierAdvanceReintegro[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as SupplierAdvanceReintegro));
-      setSupplierAdvanceReintegros(list);
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'supplierAdvanceReintegros'));
-
-    // Módulo 12: Fidelización
-    const loyaltyQ = query(collection(db, 'loyaltyTransactions'), where('branchId', '==', currentBranchId));
-    const unsubLoyalty = onSnapshot(loyaltyQ, (snap) => {
-      const list: LoyaltyTransaction[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as LoyaltyTransaction));
-      setLoyaltyTransactions(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'loyaltyTransactions'));
-
-    // Módulos Separados, Cartera y Abonos
-    const separadosQ = query(collection(db, 'separados'), where('branchId', '==', currentBranchId));
-    const unsubSeparados = onSnapshot(separadosQ, (snap) => {
-      const list: Separado[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Separado));
-      setSeparados(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'separados'));
-
-    const carteraQ = query(collection(db, 'cartera'), where('branchId', '==', currentBranchId));
-    const unsubCartera = onSnapshot(carteraQ, (snap) => {
-      const list: CarteraRecord[] = [];
-      snap.forEach((d) => {
-        const data = d.data() as CarteraRecord & { isDeleted?: boolean };
-        if (!data.isDeleted) {
-          list.push({ ...data, id: d.id });
+    const unsubShift = onSnapshot(
+      shiftQ,
+      (snap) => {
+        if (!snap.empty) {
+          const doc0 = snap.docs[0];
+          setActiveShift({ ...doc0.data(), id: doc0.id } as CashShift);
+        } else {
+          setActiveShift(null);
         }
-      });
-      setCartera(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'cartera'));
+      },
+      (error) => console.warn('Aviso listener cashShifts:', error)
+    );
 
-    const abonosQ = query(collection(db, 'abonos'), where('branchId', '==', currentBranchId));
-    const unsubAbonos = onSnapshot(abonosQ, (snap) => {
-      const list: Abono[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Abono));
-      setAbonos(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'abonos'));
-
-    const expensesQ = query(collection(db, 'expenses'), where('branchId', '==', currentBranchId));
-    const unsubExpenses = onSnapshot(expensesQ, (snap) => {
-      const list: Expense[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as Expense));
-      setExpenses(list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'expenses'));
-
-    const otherIncomesQ = query(collection(db, 'other_incomes'), where('branchId', '==', currentBranchId));
-    const unsubOtherIncomes = onSnapshot(otherIncomesQ, (snap) => {
-      const list: OtherIncome[] = [];
-      snap.forEach((d) => list.push({ ...d.data(), id: d.id } as OtherIncome));
-      setOtherIncomes(list.sort((a, b) => new Date(b.date || b.createdAt).getTime() - new Date(a.date || a.createdAt).getTime()));
-    }, (error) => handleFirestoreError(error, OperationType.GET, 'other_incomes'));
+    // Carga única inicial (getDocs, sin listener permanente) de dominios livianos de referencia
+    void refreshDataDomains(STARTUP_REFERENCE_DOMAINS, { force: true });
 
     return () => {
       unsubTables();
-      unsubAreas();
-      unsubPrepStations();
-      unsubAuditLogs();
-      unsubOrders();
-      unsubComandas();
-      unsubInventory();
-      unsubMov();
+      unsubActiveOrders();
+      unsubActiveComandas();
+      if (fallbackComandasUnsub) {
+        fallbackComandasUnsub();
+      }
       unsubShift();
-      unsubCashMov();
-      unsubCashClosures();
-      unsubPurchases();
-      unsubAdvances();
-      unsubPay();
-      unsubLoyalty();
-      unsubPayments();
-      unsubSeparados();
-      unsubCartera();
-      unsubAbonos();
-      unsubExpenses();
-      unsubOtherIncomes();
     };
-  }, [currentBranchId]);
+  }, [isAuthenticated, currentUser, currentBranchId, refreshDataDomains]);
 
   // Contexto de visibilidad de pedidos por rol:
   // - Administrador: ve todos los pedidos activos e históricos
@@ -1147,7 +1392,7 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
     try {
       const orderId = `ord-${Date.now()}`;
-      const orderNumber = orders.length > 0 ? Math.max(...orders.map((o) => o.orderNumber || 0)) + 1 : 101;
+      const orderNumber = await allocateNextOrderNumber(currentBranchId);
 
       let tableName = '';
       if (type === 'mesa' && tableId) {
@@ -1215,9 +1460,9 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         updatedAt: now,
       };
 
-      // 1. Guardar orden y actualizar estado local de inmediato para habilitar cobro instantáneo
+      // 1. Guardar orden y actualizar estado operativo local de inmediato para habilitar cobro instantáneo
       await setDoc(doc(db, 'orders', orderId), sanitizeFirestoreData(newOrder));
-      setOrders((prev) => (prev.some((o) => o.id === orderId) ? prev : [newOrder, ...prev]));
+      setRealtimeActiveOrders((prev) => (prev.some((o) => o.id === orderId) ? prev : [newOrder, ...prev]));
 
       // 2. Si es mesa, marcarla ocupada
       if (type === 'mesa' && tableId) {
@@ -1274,6 +1519,21 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           updatedAt: now,
         }).catch((err) => console.warn('Error actualizando estado del separado:', err));
 
+        setSeparados((prev) =>
+          prev.map((s) =>
+            s.id === fromSeparadoId
+              ? {
+                  ...s,
+                  sentToKitchen: true,
+                  deliveryStatus: 'en_cocina',
+                  kitchenComandaId: comandaId,
+                  finalSaleId: orderId,
+                  updatedAt: now,
+                }
+              : s
+          )
+        );
+
         await logAuditAction({
           entityType: 'pedidos',
           entityId: orderId,
@@ -1287,6 +1547,8 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       const recipeDeductions = calculateRecipeDeductions(
         items.map((i) => ({ recipe: i.effectiveRecipe || i.menuItem.recipe, quantity: i.quantity }))
       );
+      const stockUpdates = new Map<string, number>();
+      const newMovs: InventoryMovement[] = [];
       for (const [invId, deduction] of Object.entries(recipeDeductions)) {
         const invItem = inventory.find((it) => it.id === invId);
         if (invItem) {
@@ -1296,6 +1558,7 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             currentStock: newStock,
             updatedAt: now,
           });
+          stockUpdates.set(invId, newStock);
 
           // Registrar movimiento en Kardex
           const movId = `mov-${Date.now()}-${invId}`;
@@ -1314,7 +1577,20 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             createdAt: now,
           };
           await setDoc(doc(db, 'inventoryMovements', movId), mov);
+          newMovs.push(mov);
         }
+      }
+      if (stockUpdates.size > 0) {
+        setInventory((prev) =>
+          prev.map((it) =>
+            stockUpdates.has(it.id)
+              ? { ...it, currentStock: stockUpdates.get(it.id)!, updatedAt: now }
+              : it
+          )
+        );
+      }
+      if (newMovs.length > 0 && lastLoadedAtRef.current.inventoryMovements) {
+        setInventoryMovements((prev) => [...newMovs, ...prev]);
       }
 
       onOrderCreated?.(newOrder);
@@ -1574,6 +1850,8 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       const recipeDeductions = calculateRecipeDeductions(
         newItems.map((i) => ({ recipe: i.menuItem.recipe, quantity: i.quantity }))
       );
+      const stockUpdates = new Map<string, number>();
+      const newMovs: InventoryMovement[] = [];
       for (const [invId, deduction] of Object.entries(recipeDeductions)) {
         const invItem = inventory.find((it) => it.id === invId);
         if (invItem) {
@@ -1583,6 +1861,7 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             currentStock: newStock,
             updatedAt: now,
           });
+          stockUpdates.set(invId, newStock);
 
           const movId = `mov-${Date.now()}-${invId}`;
           const mov: InventoryMovement = {
@@ -1600,7 +1879,20 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             createdAt: now,
           };
           await setDoc(doc(db, 'inventoryMovements', movId), mov);
+          newMovs.push(mov);
         }
+      }
+      if (stockUpdates.size > 0) {
+        setInventory((prev) =>
+          prev.map((it) =>
+            stockUpdates.has(it.id)
+              ? { ...it, currentStock: stockUpdates.get(it.id)!, updatedAt: now }
+              : it
+          )
+        );
+      }
+      if (newMovs.length > 0 && lastLoadedAtRef.current.inventoryMovements) {
+        setInventoryMovements((prev) => [...newMovs, ...prev]);
       }
     } catch (error) {
       console.error('Error in addRoundToOrder:', error);
@@ -1638,6 +1930,25 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         cancelledBy: staffName,
         updatedAt: now,
       });
+
+      // Actualizar estado local inmediatamente (0 lecturas extra)
+      setRealtimeActiveOrders((prev) => prev.filter((o) => o.id !== orderId));
+      if (lastLoadedAtRef.current.ordersHistory) {
+        setHistoricalOrders((prev) => {
+          const updated: Order = {
+            ...targetOrder,
+            status: 'cancelado',
+            deliveryStatus: 'cancelado',
+            cancellationReason: cancelReason,
+            cancelledAt: now,
+            cancelledBy: staffName,
+            updatedAt: now,
+          };
+          return prev.some((o) => o.id === orderId)
+            ? prev.map((o) => (o.id === orderId ? updated : o))
+            : [updated, ...prev];
+        });
+      }
 
       // 2. Si tenía mesa asignada, liberarla automáticamente
       if (targetOrder.tableId) {
@@ -1983,6 +2294,9 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       };
 
       await setDoc(doc(db, 'payments', paymentId), sanitizeFirestoreData(payment));
+      if (lastLoadedAtRef.current.payments) {
+        setPayments((prev) => (prev.some((p) => p.id === paymentId) ? prev : [payment, ...prev]));
+      }
 
       // 3. Marcar los ítems seleccionados como pagados
       const updatedOrderItems = markItemsAsPaid(currentItems, effectiveSelectedIds, paymentId, now);
@@ -1995,8 +2309,8 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       const newOrderTax = Math.round(newOrderSubtotal * taxRate);
       const newOrderTotal = newOrderSubtotal + newOrderTax + (order.tip || 0);
 
-      await updateDoc(doc(db, 'orders', order.id), sanitizeFirestoreData({
-        status: allItemsPaid ? 'facturado' : 'abierto',
+      const updatedOrderFields = {
+        status: (allItemsPaid ? 'facturado' : 'abierto') as Order['status'],
         items: updatedOrderItems,
         subtotal: newOrderSubtotal,
         tax: newOrderTax,
@@ -2005,7 +2319,21 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         advanceAmount: allItemsPaid ? (order.advanceAmount || 0) : remainingAdvance,
         updatedAt: now,
         branchSnapshot,
-      }));
+      };
+
+      await updateDoc(doc(db, 'orders', order.id), sanitizeFirestoreData(updatedOrderFields));
+
+      if (allItemsPaid) {
+        setRealtimeActiveOrders((prev) => prev.filter((o) => o.id !== order.id));
+      }
+      if (lastLoadedAtRef.current.ordersHistory) {
+        const updatedOrderSnapshot: Order = { ...order, ...updatedOrderFields };
+        setHistoricalOrders((prev) =>
+          prev.some((o) => o.id === order.id)
+            ? prev.map((o) => (o.id === order.id ? updatedOrderSnapshot : o))
+            : [updatedOrderSnapshot, ...prev]
+        );
+      }
 
       // 3.1 Si la cuenta quedó saldada en su totalidad, retirar sus comandas de cocina (KDS)
       if (allItemsPaid) {
@@ -2038,6 +2366,13 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
               totalSpent: newSpent,
               visitsCount: newVisits,
             });
+            setCustomers((prev) =>
+              prev.map((c) =>
+                c.id === matchingCustomer.id
+                  ? { ...c, loyaltyPoints: newPts, totalSpent: newSpent, visitsCount: newVisits }
+                  : c
+              )
+            );
 
             const txRef = doc(collection(db, 'loyaltyTransactions'));
             const tx: LoyaltyTransaction = {
@@ -2054,6 +2389,9 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
               createdAt: now,
             };
             await setDoc(txRef, tx);
+            if (lastLoadedAtRef.current.loyaltyTransactions) {
+              setLoyaltyTransactions((prev) => [tx, ...prev]);
+            }
           }
         }
       }
@@ -3092,6 +3430,9 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         timestamp: now,
       };
       await setDoc(doc(db, 'auditLogs', logId), logDoc);
+      if (lastLoadedAtRef.current.auditLogs) {
+        setAuditLogs((prev) => [logDoc, ...prev]);
+      }
     } catch (err) {
       console.error('Error logging audit action:', err);
     }
@@ -6907,6 +7248,18 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
     return [...categories].sort((a, b) => (a.order || 0) - (b.order || 0));
   }, [catalogCategories, categories]);
 
+  // Helper para refrescar automáticamente solo los dominios bajo demanda afectados tras una escritura
+  const withDomainRefresh = <T extends (...args: any[]) => Promise<any>>(
+    fn: T,
+    domains: readonly DataDomain[]
+  ): T => {
+    return (async (...args: Parameters<T>) => {
+      const result = await fn(...args);
+      void refreshLoadedDomains(domains);
+      return result;
+    }) as T;
+  };
+
   return (
     <RestaurantContext.Provider
       value={{
@@ -6945,34 +7298,34 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         modifierGroups,
         dailyMenuProduct,
         saveDailyMenuConfig,
-        createProduct,
-        importProductsFromExcel,
-        updateProduct,
-        deleteProduct,
-        toggleProductStatus,
-        createCategory,
-        updateCategory,
-        toggleCategoryActive,
-        toggleCategoryVisibility,
-        reorderCategories,
-        reorderProducts,
-        deleteCategory,
+        createProduct: withDomainRefresh(createProduct, ['catalogConfig']),
+        importProductsFromExcel: withDomainRefresh(importProductsFromExcel, ['catalogConfig']),
+        updateProduct: withDomainRefresh(updateProduct, ['catalogConfig']),
+        deleteProduct: withDomainRefresh(deleteProduct, ['catalogConfig']),
+        toggleProductStatus: withDomainRefresh(toggleProductStatus, ['catalogConfig']),
+        createCategory: withDomainRefresh(createCategory, ['catalogConfig']),
+        updateCategory: withDomainRefresh(updateCategory, ['catalogConfig']),
+        toggleCategoryActive: withDomainRefresh(toggleCategoryActive, ['catalogConfig']),
+        toggleCategoryVisibility: withDomainRefresh(toggleCategoryVisibility, ['catalogConfig']),
+        reorderCategories: withDomainRefresh(reorderCategories, ['catalogConfig']),
+        reorderProducts: withDomainRefresh(reorderProducts, ['catalogConfig']),
+        deleteCategory: withDomainRefresh(deleteCategory, ['catalogConfig']),
         createModifierGroup,
         updateModifierGroup,
         deleteModifierGroup,
 
-        createArea,
-        updateArea,
-        toggleAreaActive,
-        deleteArea,
+        createArea: withDomainRefresh(createArea, ['salonConfig']),
+        updateArea: withDomainRefresh(updateArea, ['salonConfig']),
+        toggleAreaActive: withDomainRefresh(toggleAreaActive, ['salonConfig']),
+        deleteArea: withDomainRefresh(deleteArea, ['salonConfig']),
         createTable,
         updateTable,
         deleteTable,
         setTableStatus,
         liberateTable,
-        createPrepStation,
-        updatePrepStation,
-        togglePrepStationActive,
+        createPrepStation: withDomainRefresh(createPrepStation, ['salonConfig']),
+        updatePrepStation: withDomainRefresh(updatePrepStation, ['salonConfig']),
+        togglePrepStationActive: withDomainRefresh(togglePrepStationActive, ['salonConfig']),
         logAuditAction,
 
         quickSaleConfig,
@@ -6991,16 +7344,16 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         updateCashBase,
         deleteCashBase,
         closeCashShift,
-        addCashMovement,
-        registerCashClosure,
-        updateCashClosureValues,
-        deleteLastCashClosure,
-        updateInventoryStock,
-        createInventoryItem,
-        produceInventoryItem,
-        cancelProductionLog,
-        deleteInventoryItem,
-        restoreInventoryItem,
+        addCashMovement: withDomainRefresh(addCashMovement, ['cashMovements']),
+        registerCashClosure: withDomainRefresh(registerCashClosure, ['cashClosures']),
+        updateCashClosureValues: withDomainRefresh(updateCashClosureValues, ['cashClosures']),
+        deleteLastCashClosure: withDomainRefresh(deleteLastCashClosure, ['cashClosures']),
+        updateInventoryStock: withDomainRefresh(updateInventoryStock, ['inventoryItems', 'inventoryMovements']),
+        createInventoryItem: withDomainRefresh(createInventoryItem, ['inventoryItems']),
+        produceInventoryItem: withDomainRefresh(produceInventoryItem, ['inventoryItems', 'inventoryMovements', 'productionLogs']),
+        cancelProductionLog: withDomainRefresh(cancelProductionLog, ['inventoryItems', 'inventoryMovements', 'productionLogs']),
+        deleteInventoryItem: withDomainRefresh(deleteInventoryItem, ['inventoryItems']),
+        restoreInventoryItem: withDomainRefresh(restoreInventoryItem, ['inventoryItems']),
         updateTableStatus,
 
         // Módulo 11: Compras y Proveedores
@@ -7010,59 +7363,64 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         supplierAdvances,
         purchasePayments,
         supplierAdvanceReintegros,
-        createSupplier,
-        updateSupplier,
-        toggleSupplierStatus,
-        createPurchase,
-        createExpense,
-        createSupplierAdvance,
-        registerSupplierAdvanceReintegro,
-        voidSupplierAdvance,
-        addPurchasePayment,
-        editPurchasePayment,
-        voidPurchasePayment,
-        cancelPurchase,
+        createSupplier: withDomainRefresh(createSupplier, ['suppliers']),
+        updateSupplier: withDomainRefresh(updateSupplier, ['suppliers']),
+        toggleSupplierStatus: withDomainRefresh(toggleSupplierStatus, ['suppliers']),
+        createPurchase: withDomainRefresh(createPurchase, ['purchases', 'inventoryItems', 'inventoryMovements', 'supplierAdvances', 'purchasePayments']),
+        createExpense: withDomainRefresh(createExpense, ['expenses']),
+        createSupplierAdvance: withDomainRefresh(createSupplierAdvance, ['supplierAdvances']),
+        registerSupplierAdvanceReintegro: withDomainRefresh(registerSupplierAdvanceReintegro, ['supplierAdvances', 'supplierAdvanceReintegros']),
+        voidSupplierAdvance: withDomainRefresh(voidSupplierAdvance, ['supplierAdvances']),
+        addPurchasePayment: withDomainRefresh(addPurchasePayment, ['purchases', 'purchasePayments', 'supplierAdvances']),
+        editPurchasePayment: withDomainRefresh(editPurchasePayment, ['purchases', 'purchasePayments']),
+        voidPurchasePayment: withDomainRefresh(voidPurchasePayment, ['purchases', 'purchasePayments', 'supplierAdvances']),
+        cancelPurchase: withDomainRefresh(cancelPurchase, ['purchases', 'inventoryItems', 'inventoryMovements']),
 
         // Módulo 12: Clientes y Fidelización
         customers,
         loyaltyTransactions,
-        createCustomer,
-        updateCustomer,
-        toggleCustomerStatus,
-        adjustCustomerPoints,
+        createCustomer: withDomainRefresh(createCustomer, ['customers', 'loyaltyTransactions']),
+        updateCustomer: withDomainRefresh(updateCustomer, ['customers']),
+        toggleCustomerStatus: withDomainRefresh(toggleCustomerStatus, ['customers']),
+        adjustCustomerPoints: withDomainRefresh(adjustCustomerPoints, ['customers', 'loyaltyTransactions']),
 
         // Módulos Separados, Cartera y Abonos
         separados,
         cartera,
         abonos,
-        createSeparado,
-        registerSeparadoAbono,
-        sendSeparadoToKitchen,
-        finalizeSeparado,
-        cancelSeparado,
-        createCarteraRecord,
-        sendOrderToCartera,
-        registerCarteraAbono,
-        editAbono,
-        voidAbono,
-        cancelCarteraRecord,
-        deleteCarteraRecord,
-        toggleCarteraItemPaidChecked,
-        addProductsToCarteraRecord,
+        createSeparado: withDomainRefresh(createSeparado, ['separados', 'abonos']),
+        registerSeparadoAbono: withDomainRefresh(registerSeparadoAbono, ['separados', 'abonos']),
+        sendSeparadoToKitchen: withDomainRefresh(sendSeparadoToKitchen, ['separados']),
+        finalizeSeparado: withDomainRefresh(finalizeSeparado, ['separados', 'inventoryItems', 'inventoryMovements']),
+        cancelSeparado: withDomainRefresh(cancelSeparado, ['separados']),
+        createCarteraRecord: withDomainRefresh(createCarteraRecord, ['cartera', 'abonos']),
+        sendOrderToCartera: withDomainRefresh(sendOrderToCartera, ['cartera', 'ordersHistory']),
+        registerCarteraAbono: withDomainRefresh(registerCarteraAbono, ['cartera', 'abonos']),
+        editAbono: withDomainRefresh(editAbono, ['abonos', 'cartera', 'separados']),
+        voidAbono: withDomainRefresh(voidAbono, ['abonos', 'cartera', 'separados']),
+        cancelCarteraRecord: withDomainRefresh(cancelCarteraRecord, ['cartera', 'abonos']),
+        deleteCarteraRecord: withDomainRefresh(deleteCarteraRecord, ['cartera', 'abonos']),
+        toggleCarteraItemPaidChecked: withDomainRefresh(toggleCarteraItemPaidChecked, ['cartera']),
+        addProductsToCarteraRecord: withDomainRefresh(addProductsToCarteraRecord, ['cartera', 'inventoryItems', 'inventoryMovements']),
 
         // Medios de Pago
         paymentMethods,
-        createPaymentMethod,
-        updatePaymentMethod,
-        deletePaymentMethod,
-        togglePaymentMethodStatus,
+        createPaymentMethod: withDomainRefresh(createPaymentMethod, ['paymentMethods']),
+        updatePaymentMethod: withDomainRefresh(updatePaymentMethod, ['paymentMethods']),
+        deletePaymentMethod: withDomainRefresh(deletePaymentMethod, ['paymentMethods']),
+        togglePaymentMethodStatus: withDomainRefresh(togglePaymentMethodStatus, ['paymentMethods']),
 
         // Otros Ingresos
         otherIncomes,
-        createOtherIncome,
-        updateOtherIncome,
-        voidOtherIncome,
-        voidPayment,
+        createOtherIncome: withDomainRefresh(createOtherIncome, ['otherIncomes']),
+        updateOtherIncome: withDomainRefresh(updateOtherIncome, ['otherIncomes']),
+        voidOtherIncome: withDomainRefresh(voidOtherIncome, ['otherIncomes']),
+        voidPayment: withDomainRefresh(voidPayment, ['payments', 'ordersHistory']),
+
+        // Carga bajo demanda por vista
+        ensureViewDataLoaded,
+        refreshDataDomains,
+        isSyncingViewData,
 
         clearAllTransactionalRecords: async () => {
           if (actionLoading) throw new Error('Operación en proceso');
@@ -7159,6 +7517,26 @@ export const RestaurantProvider: React.FC<{ children: React.ReactNode }> = ({ ch
               userName: staffName,
               timestamp: now,
             });
+
+            // Reiniciar caché local de dominios históricos
+            lastLoadedAtRef.current = {};
+            lastOrderNumberRef.current = null;
+            setHistoricalOrders([]);
+            setHistoricalComandas([]);
+            setPayments([]);
+            setCashMovements([]);
+            setPurchases([]);
+            setSupplierAdvances([]);
+            setPurchasePayments([]);
+            setLoyaltyTransactions([]);
+            setSeparados([]);
+            setCartera([]);
+            setAbonos([]);
+            setOtherIncomes([]);
+            setExpenses([]);
+            setAuditLogs([]);
+            setInventoryMovements([]);
+            setCustomers([]);
           } catch (err: any) {
             console.error('Error clearing transactional records:', err);
             throw new Error(err.message || 'Error al limpiar los registros.');

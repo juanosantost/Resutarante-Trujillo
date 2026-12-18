@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import { doc, onSnapshot, setDoc } from 'firebase/firestore';
+import { doc, getDoc, setDoc } from 'firebase/firestore';
 import { db } from '../services/firebase';
 import { AppView } from '../components/layout/AppLayout';
 import {
@@ -84,17 +84,17 @@ export const MenuConfigProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isSaving, setIsSaving] = useState<boolean>(false);
 
-  // Escuchar configuración global de Firestore en tiempo real
+  // Cargar configuración global de menú una sola vez (sin listener permanente onSnapshot)
   useEffect(() => {
+    let active = true;
     const docRef = doc(db, FIRESTORE_SETTINGS_COLLECTION, FIRESTORE_MENU_DOC);
-    const unsub = onSnapshot(
-      docRef,
-      (snapshot) => {
+    getDoc(docRef)
+      .then((snapshot) => {
+        if (!active) return;
         setIsLoading(false);
         if (snapshot.exists()) {
           const data = snapshot.data() as MenuConfig;
           if (data && Array.isArray(data.sections) && Array.isArray(data.buttons)) {
-            // Asegurar que todos los botones predeterminados existan incluso si se agregaron nuevos
             const existingIds = new Set(data.buttons.map((b) => b.id));
             const missing = DEFAULT_MENU_CONFIG.buttons.filter((b) => !existingIds.has(b.id));
             const mergedButtons = [...data.buttons, ...missing];
@@ -110,17 +110,18 @@ export const MenuConfigProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             try {
               localStorage.setItem(STORAGE_KEY, JSON.stringify(updatedConfig));
             } catch {}
-            return;
           }
         }
-      },
-      (error) => {
+      })
+      .catch((error) => {
+        if (!active) return;
         setIsLoading(false);
         handleFirestoreError(error, OperationType.GET, `${FIRESTORE_SETTINGS_COLLECTION}/${FIRESTORE_MENU_DOC}`);
-      }
-    );
+      });
 
-    return () => unsub();
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Guardar configuración completa en Firestore y localStorage

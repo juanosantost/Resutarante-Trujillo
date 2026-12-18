@@ -152,16 +152,8 @@ export function sanitizeFirestoreData<T>(data: T): T {
   return data;
 }
 
-// Validación de conexión al iniciar
+// Validación de conexión ligera (evita lecturas innecesarias a Firestore en cada recarga)
 export async function initializeAuthAndConnection() {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.warn('Firebase client in offline/cache mode:', error.message);
-    } else {
-      console.warn('Firebase connection check info:', error);
-    }
-  }
+  return;
 }
 

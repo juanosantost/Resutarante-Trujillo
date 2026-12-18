@@ -395,6 +395,14 @@ export const INITIAL_MENU_ITEMS: MenuItem[] = [
 
 export async function checkAndSeedInitialData() {
   try {
+    try {
+      if (typeof window !== 'undefined' && localStorage.getItem('colmena_db_initialized_v1') === 'true') {
+        return;
+      }
+    } catch {
+      // ignore storage errors
+    }
+
     // PROTECCIÓN PERMANENTE DE DATOS REALES:
     // Verificar en el SERVIDOR si la base de datos ya fue inicializada o ya contiene datos reales.
     // Si el servidor no responde, si existe system_settings/db_initialized, o si ya existe al menos
@@ -442,6 +450,13 @@ export async function checkAndSeedInitialData() {
           },
           { merge: true }
         ).catch(() => {});
+      }
+      try {
+        if (typeof window !== 'undefined') {
+          localStorage.setItem('colmena_db_initialized_v1', 'true');
+        }
+      } catch {
+        // ignore storage errors
       }
       return;
     }

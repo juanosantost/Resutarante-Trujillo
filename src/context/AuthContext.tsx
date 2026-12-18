@@ -256,14 +256,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, []);
 
-  // 2. Listener en tiempo real para Sucursales (100% solo lectura — NUNCA sobrescribir datos reales)
+  // 2. Carga única (sin listener permanente) de Sucursales (100% solo lectura — NUNCA sobrescribir datos reales)
   useEffect(() => {
-    const unsubBranches = onSnapshot(
-      collection(db, 'branches'),
-      (snap) => {
-        if (snap.empty && snap.metadata.fromCache) {
-          return;
-        }
+    let active = true;
+    async function loadBranchesOnce() {
+      try {
+        const snap = await getDocs(collection(db, 'branches'));
+        if (!active || (snap.empty && snap.metadata.fromCache)) return;
         const list: Branch[] = [];
         snap.forEach((d) => {
           const raw = d.data();
@@ -280,21 +279,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (list.length > 0) {
           setBranches(list);
         }
-      },
-      (error) => handleFirestoreError(error, OperationType.GET, 'branches')
-    );
-
-    return () => unsubBranches();
+      } catch (error) {
+        console.warn('Aviso cargando sucursales desde Firestore:', error);
+      }
+    }
+    void loadBranchesOnce();
+    return () => {
+      active = false;
+    };
   }, []);
 
-  // 3. Listener en tiempo real para Usuarios del sistema (100% solo lectura — NUNCA sobrescribir datos reales)
+  // 3. Carga única (sin listener permanente) de Usuarios del sistema (100% solo lectura — NUNCA sobrescribir datos reales)
   useEffect(() => {
-    const unsubUsers = onSnapshot(
-      collection(db, 'users'),
-      (snap) => {
-        if (snap.empty && snap.metadata.fromCache) {
-          return;
-        }
+    let active = true;
+    async function loadUsersOnce() {
+      try {
+        const snap = await getDocs(collection(db, 'users'));
+        if (!active || (snap.empty && snap.metadata.fromCache)) return;
         const list: ColmenaUser[] = [];
         snap.forEach((d) => list.push({ ...d.data(), id: d.id } as ColmenaUser));
         if (list.length > 0) {
@@ -314,11 +315,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             return reconciled;
           });
         }
-      },
-      (error) => handleFirestoreError(error, OperationType.GET, 'users')
-    );
-
-    return () => unsubUsers();
+      } catch (error) {
+        console.warn('Aviso cargando usuarios desde Firestore:', error);
+      }
+    }
+    void loadUsersOnce();
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Solo si el SERVIDOR confirma que la base de datos es nueva (sin db_initialized) y no existe
@@ -326,8 +330,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   useEffect(() => {
     async function seedInitialUsersIfEmpty() {
       try {
+        if (typeof window !== 'undefined' && localStorage.getItem('colmena_db_initialized_v1') === 'true') {
+          return;
+        }
+      } catch {
+        // ignore storage errors
+      }
+      try {
         const markerSnap = await getDocFromServer(doc(db, 'system_settings', 'db_initialized'));
         if (markerSnap.exists()) {
+          try {
+            localStorage.setItem('colmena_db_initialized_v1', 'true');
+          } catch {}
           return;
         }
         const serverSnap = await getDocsFromServer(collection(db, 'users'));
@@ -349,7 +363,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         console.warn('Skipping initial user seed (server verification unavailable):', err);
       }
     }
-
     seedInitialUsersIfEmpty();
   }, []);
 
@@ -564,6 +577,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
 
     await setDoc(doc(db, 'users', adminId), newAdmin);
+    setAllUsers((prev) =>
+      [...prev.filter((u) => u.id !== adminId), newAdmin].sort((a, b) =>
+        (a.fullName || '').localeCompare(b.fullName || '')
+      )
+    );
     setCurrentUser(newAdmin);
   };
 
@@ -591,6 +609,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
 
     await setDoc(doc(db, 'users', newId), userDoc);
+    setAllUsers((prev) =>
+      [...prev, userDoc].sort((a, b) => (a.fullName || '').localeCompare(b.fullName || ''))
+    );
   };
 
   // Actualizar datos de usuario
@@ -602,6 +623,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       ...data,
       updatedAt: new Date().toISOString(),
     });
+
+    setAllUsers((prev) =>
+      prev
+        .map((u) => (u.id === userId ? { ...u, ...data } : u))
+        .sort((a, b) => (a.fullName || '').localeCompare(b.fullName || ''))
+    );
 
     if (currentUser && currentUser.id === userId) {
       setCurrentUser((prev) => {
@@ -623,6 +650,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       isActive: !currentStatus,
       updatedAt: new Date().toISOString(),
     });
+
+    setAllUsers((prev) =>
+      prev.map((u) => (u.id === userId ? { ...u, isActive: !currentStatus } : u))
+    );
 
     if (currentUser && currentUser.id === userId) {
       setCurrentUser((prev) => (prev ? { ...prev, isActive: !currentStatus } : null));

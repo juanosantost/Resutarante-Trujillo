@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { ThemeProvider } from './context/ThemeContext';
 import { ToastProvider } from './context/ToastContext';
 import { AuthProvider, useAuth } from './context/AuthContext';
-import { RestaurantProvider } from './context/RestaurantContext';
+import { RestaurantProvider, useRestaurant } from './context/RestaurantContext';
 import { Loader } from './components/common/Loader';
 import { LoginView } from './components/auth/LoginView';
 import { AppLayout, AppView } from './components/layout/AppLayout';
@@ -72,6 +72,7 @@ export const VIEW_LABELS: Record<AppView, string> = {
 const MainAppContent: React.FC = () => {
   const { isAuthenticated, isLoading, currentUser, logout } = useAuth();
   const { canRoleAccessView } = useMenuConfig();
+  const { ensureViewDataLoaded } = useRestaurant();
   const [currentView, setCurrentView] = useState<AppView>('home');
   const [viewHistory, setViewHistory] = useState<AppView[]>(['home']);
   const [selectedSupplierForPurchase, setSelectedSupplierForPurchase] = useState<Supplier | null>(null);
@@ -232,6 +233,13 @@ const MainAppContent: React.FC = () => {
       }
     }
   }, [currentUser]);
+
+  // Cargar bajo demanda los datos históricos/administrativos requeridos por la vista activa
+  useEffect(() => {
+    if (isAuthenticated && currentUser) {
+      void ensureViewDataLoaded(currentView);
+    }
+  }, [isAuthenticated, currentUser, currentView, ensureViewDataLoaded]);
 
   if (isLoading) {
     return (
